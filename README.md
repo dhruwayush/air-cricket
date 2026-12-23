@@ -56,7 +56,7 @@ npm run apk      # -> android/app/build/outputs/apk/debug/app-debug.apk
 ## How it works
 
 - **Three.js** renders the ground, players and ball.
-- **Players are modelled and animated in Blender** by a script (`tools/players.py`): a padded, helmeted batsman and a capped fielder, both rigged with a skeleton.
+- **Players are modelled and animated in Blender** by a script (`tools/players.py`): a padded, helmeted batsman and a capped fielder, both rigged with a skeleton. Shirts and trousers are sewn into one piece that bends at the joints, and `tools/player_textures.py` paints the maps in code: cloth folds, seams, pad canes, bat grain, scuffs and faces. Team-mates differ in height and skin tone.
   - Each body is one continuous, skinned mesh, so shoulders, elbows and knees bend smoothly. The batsman's kit has pads with vertical canes, a knee roll and straps round the back, a helmet with a steel grille, ear pieces and a stem guard, padded gloves with finger rolls, a shaped bat (bowed spine, thick edges, stickers, ribbed grip), spiked shoes and a numbered shirt with side panels. Fielders have short sleeves, hands with fingers, striped trousers and caps with hair underneath.
   - Ambient occlusion is baked into the vertex colours, so creases (under the peak, between the pad canes, round the gloves) are darker. Each player's colours are folded into four finishes (matte, satin, gloss and metal), so a player costs a few draw calls instead of twenty.
   - The batsman has 27 clips: stance, backlift, straight/cover/on/square drives, lofted drives, slog, flick, leg glance, back-foot punch and defence, forward defence, cut, late cut, upper cut, pull, hook, sweep, slog sweep, reverse sweep, scoop, leave, duck, running and non-striker idle. In every shot the bat meets the ball on the same frame, so the animation stays in sync with the timing.
@@ -79,27 +79,28 @@ npm run apk      # -> android/app/build/outputs/apk/debug/app-debug.apk
 - Low catches are taken crouching with hands together, high ones with the hands up. A dropped catch pops out of the hands, falls, and is picked up and thrown back.
 - The ball collides with the batsman's animated pads, thighs, body and helmet and rebounds. LBW is decided like ball tracking: where it pitched, whether the impact was in line (or outside off with no shot offered), and whether it would have gone on to hit the stumps.
 - Balls you leave or miss carry through to the keeper's gloves.
-- **Floodlit look.** Physically based materials with filmic tone mapping. The floodlight tower behind the striker casts real shadows across the pitch from the batsmen, bowler, keeper and stumps, and the helmet, bat and grille reflect the lit stadium. The grass has close-up blade detail on top of the mown stripes, the pitch has cracks, footmarks and relief, and the white ball has a stitched seam that spins in flight.
+- **Floodlit look.** Physically based materials with filmic tone mapping. The floodlight tower behind the striker casts real shadows across the pitch from the batsmen, bowler, keeper and stumps, and the helmet, bat and grille reflect the lit stadium. Everyone else gets four soft shadows, one from each tower. The grass has close-up blade detail on top of soft mown stripes, patchy growth, worn run-ups and the older strips of the square, the pitch has cracks, footmarks and relief, and the white ball has a stitched seam that spins in flight.
 - **The edge of the ground.** The boundary is a padded cushion in sponsor panels, its inner edge on the line. Ten metres behind it a ring of LED boards cycles through ads and lights up for fours, sixes, wickets and free hits; get close and you can see the diodes. Black sightscreens stand at both ends (the boards in front of them stay dark), there's a walkway and a low wall in front of the stands, and the four floodlight towers carry grids of lamps on catwalk frames.
-- **A living crowd.** The stands are drawn seat by seat in team colours. The crowd jumps with excitement, does a Mexican wave after a six, and fills with camera flashes on big moments, while flags wave along the front rows.
+- **A living crowd.** The stands are drawn seat by seat in team colours, in two tiers with stairways, and lit only by the floodlights' spill so the eye stays on the pitch. The crowd jumps with excitement, does a Mexican wave after a six, and fills with camera flashes on big moments, while flags wave along the front rows.
 - **Stadium sound, all synthesised in the browser with no audio files.** A murmuring crowd builds as the bowler runs in and hushes at the moment of delivery. It oohs at a play-and-miss, rises as a skier hangs in the air, groans at a dropped catch and roars for sixes and wickets, with applause, whistles, dhol drums and horns. The bat sounds different off the middle, the toe and the edge, and there are footsteps, bounces, pads, helmet knocks, stumps and gloves. Use the Sound button to mute.
 - **Commentary** in English or Hindi (or off, in the menu). The umpire calls no balls and wides, the fielders appeal for LBW, and a two-voice commentary box reacts to fours, sixes, wickets, drops, good leaves, free hits, the last ball and the result. Every line is in `tools/voice_lines.py`, recorded with Microsoft Edge's Indian English and Hindi neural voices (Prabhat and Neerja, Madhur and Swara) and embedded in the page, so it works the same in the browser and the Android app. If a clip is ever missing, the device's own speech voice reads that line instead.
-- **Built for phones.** The timing meter is a slim vertical gauge on the left edge. On touch screens the view is framed in the space above the controls, and the keeper and slips fade while they stand in front of the lens. **Graphics** in the menu is Auto, High or Fast: Fast drops the shadows and draws fewer pixels, and Auto starts on High and switches to Fast for good if play runs slowly on your device.
+- **Built for phones.** The timing meter is a slim vertical gauge on the left edge. On touch screens the view is framed in the space above the controls. Turn the phone sideways and the buttons split into a cluster under each thumb, leaving the pitch clear. In both, the keeper and slips fade while they stand in front of the lens. **Graphics** in the menu is Auto, High or Fast: Fast drops the shadows and draws fewer pixels, and Auto starts on High and switches to Fast for good if play runs slowly on your device.
 - The batsmen run between the wickets, and fielders pick up and throw back.
 - A perfectly timed shot gets a short hit-stop, a slow-motion moment and camera shake. On Club level the spot where the ball will pitch is shown as it is bowled.
 - All input goes through `requestShot(direction)` and `setGuard(position)`, so new controllers can plug in without touching game logic.
 
 ## Modes
 
-- **Daily challenge.** A new chase every day at midnight, and everyone in the world faces the same deliveries. The day's date seeds the random number generator, so every ball's line, length, pace, swing and spin, each over's bowler and the captain's plan come out identically on every device. The level is fixed at Pro. Only your first go counts: it's saved with your winning streak, and later goes are practice. **Share result** copies (or on a phone, shares) your score and a ball-by-ball line like `4 1 . 6 W 2 | 4 wd 1 nb4 6 .` (`wd` is a wide, `nb4` a no ball you hit for four). A wide or no ball is bowled again from the same seed, so everyone who got one faces the same extra ball too.
+- **Daily challenge.** A new chase every day at midnight, and everyone in the world faces the same deliveries. The day's date seeds the random number generator, so every ball's line, length, pace, swing and spin, each over's bowler and the captain's plan come out identically on every device. The level is fixed at Pro. Only your first go counts: it's saved after every ball, so a new game or a reload carries on from your last ball (one already on its way when you left counts as a dot). The result is kept with your winning streak, and later goes are practice. **Share result** copies (or on a phone, shares) your score and a ball-by-ball line like `4 1 . 6 W 2 | 4 wd 1 nb4 6 .` (`wd` is a wide, `nb4` a no ball you hit for four). A wide or no ball is bowled again from the same seed, so everyone who got one faces the same extra ball too.
 - **Chase 36** off 2 overs with 3 wickets.
-- **Random chase.** A random target (6 to 24 balls, 1 to 3 wickets, and a bowling attack of pace, spin, mixed or death bowling) with a replay code. Replay the same code, or give it to a friend, and you both face the same balls.
+- **Random chase.** A random target (6 to 24 balls, 1 to 3 wickets, and a bowling attack of pace, spin, mixed or death bowling) with a replay code. Replay the same code, or give it to a friend, and you both face the same balls if you play the same level. Type a code in the menu, or open a link like `?chase=1234&level=pro`; **Challenge a friend** on the scorecard shares one.
 - **Super Over.** Six balls, two wickets, against a death-bowling attack of yorkers, bouncers and slower balls, with the field back. The opposition's score is set first; tie it and you go to another Super Over.
 - **Free nets** with no target.
-- Three bowling levels: Club, Pro, International
+- Three bowling levels: Club, Pro, International. Going up a level means faster bowling, a smaller window for perfect timing, and fielders who run faster and drop less.
+- **Hitting in the air is a choice, not a cheat.** A lofted shot needs the right ball and good timing: a yorker can't be got under, a short ball comes off high on the bat, and a mistimed one loses its distance and gets caught. Along the ground, perfect timing steers the ball into the nearest gap. Keep scoring in one place and the captain puts someone there. The numbers are in `BAL`, `LEVELS` and `SHOTS` in `src/game.html`.
 - Right- or left-handed batting
 
-Your daily results, streak and wins in each mode are kept in the browser (`localStorage`).
+Your settings, daily results, streak and wins in each mode are kept in the browser (`localStorage`).
 
 ## Working on it
 
@@ -107,13 +108,14 @@ Your daily results, streak and wins in each mode are kept in the browser (`local
 | --- | --- |
 | `src/game.html` | The game source |
 | `tools/players.py` | Builds, rigs and animates the players in Blender and exports `tools/build/*.glb` |
+| `tools/player_textures.py` | Paints the players' colour, relief and finish maps for `players.py` |
 | `tools/build_page.py` | Embeds the models and commentary into `src/game.html` and writes `index.html` |
 | `tools/voice_lines.py` | Every commentary line, and a script that records them with Edge's neural voices |
 | `sounds/voice/<group>/<id>.mp3` | Recorded commentary clips, embedded by `build_page.py` |
 
 ```sh
-pip install bpy==4.2.0            # Blender as a Python module (Python 3.11)
-python3 tools/players.py           # rebuild the players -> tools/build/ (bakes occlusion with Cycles)
+pip install bpy==4.2.0 pillow     # Blender as a Python module (Python 3.11)
+python3 tools/players.py           # rebuild the players -> tools/build/ (bakes with Cycles; add `export fielder` for just one)
 python3 tools/players.py rest      # quick still renders of both players (add --ao to bake)
 python3 tools/players.py bat pull,cut 0.167,0.45   # render preview frames to tools/preview/
 python3 tools/build_page.py        # rebuild index.html

@@ -5,23 +5,30 @@ Builds two rigged, low-poly characters in Blender and exports them as glTF:
   - batsman.glb : batting kit, pads, gloves, helmet, bat, with batting animations
   - fielder.glb : fielding kit and cap, with fielding and bowling animations
 
-Run headless:  python3 tools/players.py            (needs `pip install bpy`)
+Run headless:  python3 tools/players.py            (needs `pip install bpy==4.2.0 pillow`)
 Preview only:  python3 tools/players.py preview
 
 Axes (Blender): character faces -Y, its left (.L) is +X, up is +Z.
 For the batsman the bowler is at +X (left shoulder toward the bowler, like a
 right-hander), the off side is -Y and the stumps are behind at -X.
 """
+import json
 import math
 import os
+import struct
 import sys
 
 import bpy  # noqa: E402  (must come before addon_utils)
 import addon_utils
 import bmesh
+import numpy as np
 from mathutils import Euler, Matrix, Vector
+from mathutils.bvhtree import BVHTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import player_textures as tex  # noqa: E402
+
 OUT = os.path.join(HERE, "build")
 PREVIEW = os.path.join(HERE, "preview")
 FPS = 30
@@ -401,29 +408,100 @@ JP = lambda k: Vector(J[k])
 # body
 # --------------------------------------------------------------------------
 
-def torso(kind, shirt, trousers, belt, panel):
-    sections = [   # z, half-width, half-depth, depth offset (+ is the back)
-        (0.84, 0.124, 0.09, 0.006), (0.88, 0.157, 0.103, 0.006), (0.94, 0.168, 0.108, 0.006),
-        (0.995, 0.164, 0.104, 0.004), (1.035, 0.159, 0.101, 0.002), (1.09, 0.150, 0.099, 0.0),
-        (1.15, 0.155, 0.103, -0.003), (1.22, 0.169, 0.110, -0.006), (1.29, 0.183, 0.116, -0.007),
-        (1.35, 0.192, 0.116, -0.004), (1.40, 0.198, 0.112, 0.0), (1.435, 0.196, 0.104, 0.004),
-        (1.465, 0.178, 0.093, 0.006), (1.49, 0.138, 0.08, 0.008), (1.508, 0.096, 0.068, 0.008), (1.522, 0.064, 0.058, 0.008),
-    ]   # the top rings run the shoulder line up into the neck, so the shoulders slope instead of sitting square
-    pts = [(0, yo, z) for z, _, _, yo in sections]
-    prof = [(rx, ry) for _, rx, ry, _ in sections]
+def spread_matrix(bone):
+    """How each bone stands while the clothes are tailored: arms and legs held away from the body."""
+    part, _, s = bone.partition(".")
+    sx = 1 if s == "L" else -1
+    if part in ("upper_arm", "forearm", "hand"):
+        c, R = JP("shoulder." + s), Matrix.Rotation(-tex.ARM_SPREAD * sx, 4, "Y")
+    elif part in ("thigh", "shin", "foot"):
+        c, R = JP("hip." + s), Matrix.Rotation(-tex.LEG_SPREAD * sx, 4, "Y")
+    else:
+        return Matrix.Identity(4)
+    return Matrix.Translation(c) @ R @ Matrix.Translation(-c)
 
-    def mat_fn(i, a):
-        z = (sections[i][0] + sections[i + 1][0]) / 2
-        if z < 0.995:
-            return trousers
-        if z < 1.035:
-            return belt
-        if panel and 1.06 < z < 1.42 and abs(math.cos(a)) > 0.9:   # contrasting side panels on the shirt
-            return panel
-        return shirt
+
+def tailor(name, pieces, material, tris, voxel=0.007, soften=6, blend_steps=5):
+    """Sew closed tubes into one garment. The pieces are spread apart, fused into a single skin, smoothed where they
+    meet and thinned to `tris` triangles; bone weights carry over from the pieces and are blended across the seams, so
+    shoulders and hips bend as one cloth. The garment is then folded back into the rest pose."""
+    verts, faces, ws = [], [], []
+    for ob in pieces:
+        names = {g.index: g.name for g in ob.vertex_groups}
+        o = len(verts)
+        for v in ob.data.vertices:
+            w = {names[g.group]: g.weight for g in v.groups}
+            top = max(w, key=w.get)
+            verts.append(spread_matrix(top) @ v.co)
+            ws.append(w)
+        faces += [tuple(o + i for i in p.vertices) for p in ob.data.polygons]
+        bpy.data.objects.remove(ob, do_unlink=True)
+    src = BVHTree.FromPolygons(verts, faces)
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([tuple(v) for v in verts], [], faces)
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.collection.objects.link(ob)
+    bpy.context.view_layer.objects.active = ob
+
+    def apply(kind, **kw):
+        m = ob.modifiers.new(kind, kind)
+        for k, v in kw.items():
+            setattr(m, k, v)
+        bpy.ops.object.modifier_apply(modifier=m.name)
+
+    apply("REMESH", mode="VOXEL", voxel_size=voxel)
+    apply("SMOOTH", factor=0.5, iterations=soften)
+    apply("TRIANGULATE")
+    apply("DECIMATE", ratio=min(1.0, tris / len(ob.data.polygons)))
+    me = ob.data
+    n = len(me.vertices)
+    bones = sorted({b for w in ws for b in w})
+    W = np.zeros((n, len(bones)))
+    for v in me.vertices:
+        _, _, f, _ = src.find_nearest(v.co)
+        k = [(i, 1 / ((verts[i] - v.co).length + 1e-3) ** 2) for i in faces[f]]
+        tot = sum(x for _, x in k)
+        for i, x in k:
+            for b, w in ws[i].items():
+                W[v.index, bones.index(b)] += w * x / tot
+    E = np.array([e.vertices[:] for e in me.edges])
+    deg = np.bincount(E.ravel(), minlength=n)[:, None]
+    for _ in range(blend_steps):
+        A = np.zeros_like(W)
+        np.add.at(A, E[:, 0], W[E[:, 1]])
+        np.add.at(A, E[:, 1], W[E[:, 0]])
+        W = 0.5 * W + 0.5 * A / deg
+    W[W < np.sort(W, 1)[:, -min(4, len(bones))][:, None]] = 0        # at most four bones per vertex
+    W[W < 0.02] = 0
+    W /= W.sum(1, keepdims=True)
+    M = np.array([np.array(spread_matrix(b)) for b in bones])
+    co = np.array([v.co[:] for v in me.vertices])
+    at = me.attributes.new("P0", "FLOAT_VECTOR", "POINT")
+    at.data.foreach_set("vector", co.astype(np.float32).ravel())
+    B = np.einsum("vb,bij->vij", W, M)
+    rest = np.linalg.solve(B[:, :3, :3], (co - B[:, :3, 3])[..., None])[..., 0]
+    me.vertices.foreach_set("co", rest.astype(np.float32).ravel())
+    me.materials.append(material)
+    me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+    for j, b in enumerate(bones):
+        g = ob.vertex_groups.new(name=b)
+        for i in np.nonzero(W[:, j])[0]:
+            g.add([int(i)], float(W[i, j]), "REPLACE")
+    me.update()
+    return ob
+
+
+def shirt_parts(kind, cloth, tris):
+    """A loose short-sleeved shirt, bloused over the waistband."""
+    secs = [   # z, half-width, half-depth, depth offset (+ is the back)
+        (0.985, 0.150, 0.094, 0.004), (1.02, 0.158, 0.101, 0.003), (1.045, 0.172, 0.116, 0.002), (1.075, 0.176, 0.121, 0.0),
+        (1.13, 0.171, 0.119, -0.002), (1.21, 0.178, 0.121, -0.005), (1.29, 0.190, 0.126, -0.006), (1.35, 0.198, 0.124, -0.003),
+        (1.40, 0.200, 0.117, 0.001), (1.435, 0.194, 0.107, 0.005), (1.468, 0.166, 0.095, 0.007), (1.496, 0.122, 0.082, 0.008),
+        (1.514, 0.078, 0.068, 0.008),
+    ]
 
     def w_fn(i):
-        z = sections[i][0]
+        z = secs[i][0]
         if z < 1.02:
             return {"hips": 1.0}
         if z < 1.14:
@@ -432,79 +510,49 @@ def torso(kind, shirt, trousers, belt, panel):
             return {"spine": 1.0}
         if z < 1.34:
             return wb((z - 1.24) / 0.1, "spine", "chest")
-        if z < 1.48:
-            return {"chest": 1.0}
-        return wb((z - 1.48) / 0.04, "chest", "neck")
+        return {"chest": 1.0}
 
-    return tube(kind + "_torso", pts, prof, mat_fn, w_fn, n=28, up=(0, -1, 0))
+    pieces = [tube("t", [(0, yo, z) for z, _, _, yo in secs], [(a, b) for _, a, b, _ in secs], lambda i, a: cloth, w_fn, n=28)]
+    fill = []
+    for s in ("L", "R"):
+        S, E = JP("shoulder." + s), JP("elbow." + s)
+        rows = [(S + Vector((-0.012 * (1 if s == "L" else -1), 0, 0.038 * math.sin(a) - 0.008)), 0.054 * math.cos(a)) for a in (1.4, 1.1, 0.75, 0.35)]
+        L = (E - S).length
+        rows += [(lerpv(S, E, t / L), rad) for t, rad in ((0.014, 0.055), (0.05, 0.057), (0.1, 0.061), (0.15, 0.065), (0.2, 0.07))]
+        pieces.append(tube("s", [p for p, _ in rows], [(q * 0.97, q * 1.03) for _, q in rows], lambda i, a: cloth,
+                           lambda i, s=s: {"upper_arm." + s: 1.0}, n=16))
+        # the shoulder muscle inside keeps the shirt filled out when the arm goes up
+        fill.append(ellipsoid(S + Vector((0, 0, -0.022)), (0.046, 0.05, 0.056), cloth, "upper_arm." + s, seg=10, rings=7))
+    return [tailor(kind + "_shirt", pieces, cloth, tris)] + fill
 
 
-def arm(kind, s, sx, sleeve, cuff, skin, long_sleeve):
-    """Shoulder to wrist as one tube; long sleeves for the batsman, short for fielders."""
+def trouser_parts(kind, cloth, tris):
+    """Loose cricket trousers, breaking over the shoe."""
+    secs = [(0.85, 0.120, 0.095, 0.008), (0.885, 0.160, 0.113, 0.008), (0.93, 0.172, 0.119, 0.008), (0.98, 0.169, 0.113, 0.005),
+            (1.01, 0.163, 0.107, 0.003), (1.032, 0.161, 0.105, 0.002)]
+    pieces = [tube("p", [(0, yo, z) for z, _, _, yo in secs], [(a, b) for _, a, b, _ in secs], lambda i, a: cloth, lambda i: {"hips": 1.0}, n=28)]
+    for s in ("L", "R"):
+        H, K, A = JP("hip." + s), JP("knee." + s), JP("ankle." + s)
+        rows = [(H + Vector((0, 0.002, 0.03)), (0.074, 0.086), {"thigh." + s: 1.0})]
+        for u, a, b in ((0.08, 0.090, 0.099), (0.22, 0.092, 0.097), (0.42, 0.087, 0.09), (0.65, 0.079, 0.081), (0.84, 0.073, 0.075), (0.93, 0.071, 0.073)):
+            rows.append((lerpv(H, K, u) + Vector((0, 0.004, 0)), (a, b), wb((u - 0.78) / 0.44, "thigh." + s, "shin." + s)))
+        for u, a, b, back in ((0.0, 0.0705, 0.073, 0.0), (0.07, 0.07, 0.073, 0.004), (0.2, 0.069, 0.074, 0.009), (0.36, 0.068, 0.074, 0.012),
+                              (0.55, 0.066, 0.07, 0.01), (0.75, 0.063, 0.066, 0.006), (0.9, 0.064, 0.069, 0.0), (0.985, 0.066, 0.074, -0.006)):
+            rows.append((lerpv(K, A, u) + Vector((0, back, 0)), (a, b), wb((u + 0.22) / 0.44, "thigh." + s, "shin." + s) if u < 0.22 else {"shin." + s: 1.0}))
+        pieces.append(tube("l", [x for x, _, _ in rows], [x for _, x, _ in rows], lambda i, a: cloth, lambda i, rows=rows: rows[i][2], n=20))
+    return [tailor(kind + "_trousers", pieces, cloth, tris, blend_steps=6)]
+
+
+def arm(kind, s, sx, skin):
+    """The bare arm below the sleeve: elbow, forearm muscle, flat wrist."""
     S, E, W = JP("shoulder." + s), JP("elbow." + s), JP("wrist." + s)
-    rows = []   # (point, (side, front) radius, weights, material of the band below)
-
-    def add(p, r, w, m):
-        rows.append((Vector(p), r, w, m))
-
-    # the shoulder is a dome centred on the joint itself: a ball turning about its own centre stays put, so the
-    # shoulder keeps its round shape in every pose instead of folding where separate pieces meet
-    loose = 0.005
-    for ang in (78, 58, 38, 18):
-        c, sn = math.cos(math.radians(ang)), math.sin(math.radians(ang))
-        add(S + Vector((0, 0, 0.052 * sn)), ((0.05 + loose) * c, (0.055 + loose) * c), {"upper_arm." + s: 1.0}, sleeve)
-    for u, rs, rf in ((0.0, 0.05, 0.055), (0.12, 0.051, 0.055), (0.3, 0.049, 0.053), (0.5, 0.046, 0.049)):
-        w = {"upper_arm." + s: 1.0}
-        add(lerpv(S, E, u), (rs + loose, rf + loose), w, sleeve)
-    if not long_sleeve:   # short sleeve: hem, then bare arm
-        add(lerpv(S, E, 0.56), (0.047 + loose + 0.003, 0.05 + loose + 0.003), {"upper_arm." + s: 1.0}, sleeve)
-        add(lerpv(S, E, 0.565), (0.045, 0.047), {"upper_arm." + s: 1.0}, skin)
-        loose, m_ = 0.0, skin
-    else:
-        m_ = sleeve
-    for u, rs, rf in ((0.72, 0.045, 0.047), (0.88, 0.042, 0.044), (1.0, 0.04, 0.042)):
-        add(lerpv(S, E, u), (rs + loose, rf + loose), wb((u - 0.82) / 0.36, "upper_arm." + s, "forearm." + s), m_)
-    for u, rs, rf in ((0.12, 0.042, 0.046), (0.35, 0.041, 0.043), (0.62, 0.035, 0.035), (0.84, 0.03, 0.027)):
-        w = wb((u + 0.18) / 0.36, "upper_arm." + s, "forearm." + s) if u < 0.2 else {"forearm." + s: 1.0}
-        add(lerpv(E, W, u), (rs + loose, rf + loose), w, m_)
-    if long_sleeve:   # ribbed cuff over the wrist
-        add(lerpv(E, W, 0.86), (0.035, 0.033), {"forearm." + s: 1.0}, cuff)
-        add(lerpv(E, W, 1.0) + Vector((0, 0, -0.005)), (0.034, 0.032), {"forearm." + s: 0.7, "hand." + s: 0.3}, cuff)
-    else:
-        add(lerpv(E, W, 1.0) + Vector((0, 0, -0.012)), (0.027, 0.021), {"forearm." + s: 0.5, "hand." + s: 0.5}, skin)
-    pts = [r[0] for r in rows]
-    prof = [r[1] for r in rows]
-    return tube(f"{kind}_arm_{s}", pts, prof, lambda i, a: rows[i][3], lambda i: rows[i][2], n=16, up=(0, -1, 0))
-
-
-def leg(kind, s, sx, trousers, stripe):
-    H, K, A = JP("hip." + s), JP("knee." + s), JP("ankle." + s)
-    rows = []
-
-    def add(p, r, w):
-        rows.append((Vector(p), r, w))
-
-    lo = 0.012   # trousers sit a little off the leg
-    add(H + Vector((-0.012 * sx, 0.0, 0.05)), (0.08, 0.085), {"hips": 0.65, "thigh." + s: 0.35})
-    for u, rs, rf, w in ((0.06, 0.088, 0.09, {"hips": 0.35, "thigh." + s: 0.65}), (0.2, 0.084, 0.087, None),
-                         (0.42, 0.077, 0.078, None), (0.65, 0.068, 0.068, None), (0.84, 0.06, 0.06, None)):
-        add(lerpv(H, K, u), (rs + lo, rf + lo), w or {"thigh." + s: 1.0})
-    add(K, (0.056 + lo, 0.058 + lo), {"thigh." + s: 0.5, "shin." + s: 0.5})
-    for u, rs, rf, back in ((0.12, 0.054, 0.058, 0.004), (0.32, 0.055, 0.064, 0.012), (0.55, 0.05, 0.054, 0.008),
-                            (0.78, 0.042, 0.044, 0.002), (0.92, 0.038, 0.04, 0.0)):
-        w = wb((u + 0.16) / 0.32, "thigh." + s, "shin." + s) if u < 0.16 else {"shin." + s: 1.0}
-        add(lerpv(K, A, u) + Vector((0, back, 0)), (rs + lo, rf + lo), w)
-    add(A + Vector((0, 0, 0.015)), (0.046, 0.05), {"shin." + s: 0.7, "foot." + s: 0.3})
-    pts = [r[0] for r in rows]
-    prof = [r[1] for r in rows]
-
-    def mat_fn(i, a):
-        # a = 0 points to -X; the outer side of the left leg is +X
-        if stripe and math.cos(a) * -sx > 0.96:
-            return stripe
-        return trousers
-
-    return tube(f"{kind}_leg_{s}", pts, prof, mat_fn, lambda i: rows[i][2], n=18, up=(0, -1, 0))
+    rows = [(lerpv(S, E, u), r_, wb((u - 0.8) / 0.4, "upper_arm." + s, "forearm." + s)) for u, r_ in
+            ((0.5, (0.046, 0.05)), (0.72, (0.045, 0.049)), (0.86, (0.041, 0.045)), (0.96, (0.040, 0.043)))]
+    for u, a, b, off in ((0.06, 0.042, 0.045, 0.0), (0.18, 0.045, 0.049, -0.002), (0.32, 0.044, 0.048, -0.003), (0.5, 0.039, 0.041, -0.002),
+                         (0.7, 0.032, 0.032, 0.0), (0.88, 0.027, 0.024, 0.0)):
+        rows.append((lerpv(E, W, u) + Vector((0.003 * sx, off, 0)), (a, b), wb((u + 0.2) / 0.4, "upper_arm." + s, "forearm." + s) if u < 0.2 else {"forearm." + s: 1.0}))
+    rows.append((W + Vector((0, 0, -0.012)), (0.026, 0.022), {"forearm." + s: 0.5, "hand." + s: 0.5}))
+    return tube(f"{kind}_arm_{s}", [x[0] for x in rows], [x[1] for x in rows], lambda i, a: skin, lambda i: rows[i][2], n=14)
 
 
 def shoe(s, sx, upper, sole, accent):
@@ -533,37 +581,43 @@ def shoe(s, sx, upper, sole, accent):
     return [up_, so]
 
 
-def head_parts(skin, eye, hair, with_hair):
-    parts = []
-    parts.append(ellipsoid((0, 0.006, 1.69), (0.085, 0.098, 0.11), skin, "head", seg=24, rings=16))   # skull
-    parts.append(ellipsoid((0, -0.03, 1.628), (0.068, 0.072, 0.058), skin, "head", seg=18, rings=12))  # jaw
-    parts.append(ellipsoid((0, -0.074, 1.597), (0.03, 0.024, 0.024), skin, "head", seg=10, rings=8))  # chin
-    parts.append(ellipsoid((0, -0.097, 1.668), (0.012, 0.019, 0.027), skin, "head", seg=12, rings=8, rot=(0.3, 0, 0)))  # nose
-    for x in (0.087, -0.087):
-        parts.append(ellipsoid((x, 0.004, 1.68), (0.012, 0.026, 0.032), skin, "head", seg=10, rings=8))   # ears
-        parts.append(ellipsoid((x * 0.38, -0.088, 1.7), (0.012, 0.006, 0.007), eye, "head", seg=8, rings=6))  # eyes
-        parts.append(ellipsoid((x * 0.39, -0.093, 1.722), (0.02, 0.006, 0.005), hair, "head", seg=8, rings=4))  # brows
-    if with_hair:
-        h = ellipsoid((0, 0.008, 1.695), (0.09, 0.104, 0.116), hair, "head", seg=24, rings=16)
-        mw = h.matrix_world
-        bm = bmesh.new()
-        bm.from_mesh(h.data)
-        W = lambda v: mw @ v.co
-        bmesh.ops.delete(bm, geom=[v for v in bm.verts if W(v).z < 1.655 or (W(v).y < -0.05 and W(v).z < 1.745)
-                                   or (abs(W(v).x) > 0.07 and W(v).y < 0.02 and W(v).z < 1.69)], context="VERTS")
-        bm.to_mesh(h.data)
-        bm.free()
-        parts.append(h)
+def head_parts(face, detail):
+    """One sculpted head (tex.head_sdf), sampled more finely at the front, plus the ears. The fine shape the mesh
+    leaves out, and the eyes, brows and beard, are in the texture maps."""
+    nu, nv = detail
+    D, faces = [], []
+    for j in range(nv + 1):
+        el = math.pi * j / nv
+        for i in range(nu):
+            a = 2 * math.pi * i / nu
+            az = a - 0.5 * math.sin(a)                     # a = 0 looks straight ahead
+            D.append((math.sin(az) * math.sin(el), -math.cos(az) * math.sin(el), -math.cos(el)))
+    for j in range(nv):
+        for i in range(nu):
+            k = (i + 1) % nu
+            faces.append((j * nu + i, j * nu + k, (j + 1) * nu + k, (j + 1) * nu + i))
+    D = np.array(D)
+    pts = tex.HEAD_C + D * tex.head_radius(D)[:, None]
+    ob = mesh_obj("head", [Vector(p) for p in pts], faces, [face] * len(faces), [{"head": 1.0}] * len(pts))
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(ob.data)
+    bm.free()
+    parts = [ob]
+    for x in (0.077, -0.077):
+        parts.append(ellipsoid((x, 0.012, 1.682), (0.009, 0.019, 0.03), face, "head", seg=10, rings=8, rot=(-0.2, 0, 0.35 if x > 0 else -0.35)))
     return parts
 
 
 def neck_and_collar(kind, skin, collar):
-    n = tube(kind + "_neck", [(0, 0.012, 1.44), (0, 0.008, 1.52), (0, 0.004, 1.6)], [(0.054, 0.05), (0.05, 0.047), (0.048, 0.046)],
+    n = tube(kind + "_neck", [(0, 0.012, 1.44), (0, 0.008, 1.52), (0, 0.004, 1.6)], [(0.07, 0.06), (0.061, 0.058), (0.056, 0.055)],
              lambda i, a: skin, lambda i: [{"chest": 0.6, "neck": 0.4}, {"neck": 1.0}, {"neck": 0.6, "head": 0.4}][i], n=14, up=(0, -1, 0))
-    bpy.ops.mesh.primitive_torus_add(major_radius=0.064, minor_radius=0.012, major_segments=28, minor_segments=8,
-                                     location=(0, 0.006, 1.51), rotation=(-0.18, 0, 0))
+    bpy.ops.mesh.primitive_torus_add(major_radius=0.07, minor_radius=0.01, major_segments=24, minor_segments=6,
+                                     location=(0, 0.004, 1.514), rotation=(-0.28, 0, 0))
     c = bpy.context.active_object
-    c.scale = (1.0, 0.86, 1.0)
+    c.scale = (1.0, 0.92, 1.0)
     bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
     _finish(c, collar, "chest")
     weighted(c, {"chest": 0.75, "neck": 0.25})
@@ -611,7 +665,7 @@ def batting_glove(s, sx, glove, rolls, cuff):
     return parts
 
 
-def leg_pad(s, sx, pad, strap, buckle, top=0.66, wings=1.85, n_straps=3, rib=0.006):
+def leg_pad(s, sx, pad, strap, buckle, top=0.66, wings=1.85, n_straps=3):
     """A batting pad: a curved shell over the front of the shin with vertical canes, a three-roll knee,
     side wings and a top flap over the thigh, held on by straps round the back of the calf."""
     K, A = JP("knee." + s), JP("ankle." + s)
@@ -632,10 +686,8 @@ def leg_pad(s, sx, pad, strap, buckle, top=0.66, wings=1.85, n_straps=3, rib=0.0
         z = z0 + (top - z0) * v
         th = (u * 2 - 1) * half_angle(z)
         R = 0.078 + 0.012 * (th / wings) ** 2
-        if abs(th) < 1.35 and (z < 0.47 or z > 0.6):                        # vertical canes
-            R += rib * (0.5 + 0.5 * math.cos(2 * math.pi * th / 0.34)) * math.cos(th * 0.9)
-        if 0.47 <= z <= 0.6:                                                   # knee rolls
-            R += 0.016 * (0.5 + 0.5 * math.cos(2 * math.pi * (z - 0.47) / 0.043)) * max(0.0, math.cos(th * 0.8))
+        if 0.46 <= z <= 0.61:                                                  # the knee roll stands out; its ribs and the canes are relief
+            R += 0.014 * math.sin(math.pi * (z - 0.46) / 0.15) * max(0.0, math.cos(th * 0.8))
         if z < 0.17:                                                           # instep: curls in at the bottom
             R -= 0.25 * (0.17 - z)
         c = axis(z)
@@ -648,7 +700,7 @@ def leg_pad(s, sx, pad, strap, buckle, top=0.66, wings=1.85, n_straps=3, rib=0.0
         t = (z - 0.56) / max(0.01, top - 0.56)
         return {"shin." + s: 1 - 0.7 * t, "thigh." + s: 0.7 * t}
 
-    parts = [surface(f"pad_{s}", fn, 28, 30, lambda u, v: pad, w_fn, thickness=0.022)]
+    parts = [surface(f"pad_{s}", fn, 18, 16, lambda u, v: pad, w_fn, thickness=0.022)]
     zs = (0.2, 0.32, 0.43)[:n_straps] if n_straps > 2 else (0.22, 0.4)
     for z in zs:   # straps: from wing to wing round the back of the calf
         c = axis(z) + Vector((0, 0.012, 0))
@@ -732,7 +784,7 @@ def helmet_parts(shell, grille, strap):
     return parts
 
 
-def bat_parts(willow, grip, label, label2):
+def bat_parts(willow, grip):
     top = BAT_TOP
     xf = top.x - 0.02                          # face of the blade (it faces -x)
     zs, zt = top.z - 0.31, top.z - 0.86        # shoulder and toe
@@ -755,7 +807,7 @@ def bat_parts(willow, grip, label, label2):
         return pts
 
     verts, faces, fm, ws = [], [], [], []
-    nz = 40
+    nz = 18
     for j in range(nz + 1):
         z = zt + (zs - zt) * j / nz
         ring = section(z)
@@ -764,17 +816,10 @@ def bat_parts(willow, grip, label, label2):
         ws += [{"bat": 1.0}] * len(ring)
     m = len(rings[0])
     for j in range(nz):
-        t = (j + 0.5) / nz
         for k in range(m):
             k2 = (k + 1) % m
             faces.append((rings[j][k], rings[j][k2], rings[j + 1][k2], rings[j + 1][k]))
-            face_side = k < n_side
-            if face_side and 0.66 < t < 0.8:
-                fm.append(label if 0.68 < t < 0.78 else label2)
-            elif not face_side and 0.4 < t < 0.62 and n_side + 2 < k < 2 * n_side - 1:
-                fm.append(label)
-            else:
-                fm.append(willow)
+            fm.append(willow)
     for ring, z in ((rings[0], zt), (rings[-1], zs)):
         c = sum((verts[i] for i in ring), Vector()) / len(ring)
         verts.append(c)
@@ -794,8 +839,8 @@ def bat_parts(willow, grip, label, label2):
                       lambda i: {"bat": 1.0}, n=14, up=(1, 0, 0)))
     # handle with a ribbed rubber grip and an end cap
     hp, hr = [], []
-    for k in range(61):
-        z = zs + 0.04 + (top.z + 0.012 - zs - 0.04) * k / 60
+    for k in range(25):
+        z = zs + 0.04 + (top.z + 0.012 - zs - 0.04) * k / 24
         hp.append(Vector((xf + 0.02, top.y, z)))
         hr.append(0.0172 + (0.0011 if k % 2 else 0.0))
     parts.append(tube("handle", hp, hr, lambda i, a: grip, lambda i: {"bat": 1.0}, n=12))
@@ -806,8 +851,8 @@ def cap_parts(cap, button):
     c = ellipsoid((0, 0.008, 1.722), (0.095, 0.108, 0.114), cap, "head", seg=24, rings=14)
     bm = bmesh.new()
     bm.from_mesh(c.data)
-    W = lambda v: c.matrix_world @ v.co
-    bmesh.ops.delete(bm, geom=[v for v in bm.verts if W(v).z < 1.716 - 0.22 * W(v).y], context="VERTS")   # brow at the front, lower behind
+    bmesh.ops.bisect_plane(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:], plane_co=c.matrix_world.inverted() @ Vector((0, 0, 1.716)),
+                           plane_no=(0, 0.22, 1), clear_inner=True)            # brow at the front, lower behind
     bm.to_mesh(c.data)
     bm.free()
     parts = [c, ellipsoid((0, 0.004, 1.835), (0.011, 0.011, 0.007), button, "head", seg=8, rings=4)]
@@ -825,47 +870,6 @@ def cap_parts(cap, button):
     return parts
 
 
-def shirt_number(text, torso_ob, colour):
-    """A number printed on the back of the shirt, shrink-wrapped onto it."""
-    cu = bpy.data.curves.new("num", "FONT")
-    cu.body = text
-    cu.size = 0.15
-    cu.align_x = "CENTER"
-    cu.align_y = "CENTER"
-    ob = bpy.data.objects.new("num", cu)
-    bpy.context.collection.objects.link(ob)
-    # text faces +z: turn it to face backwards (+y), reading left to right for someone behind
-    ob.matrix_world = Matrix(((-1, 0, 0, 0), (0, 0, 1, 0.2), (0, 1, 0, 1.285), (0, 0, 0, 1)))
-    bpy.ops.object.select_all(action="DESELECT")
-    ob.select_set(True)
-    bpy.context.view_layer.objects.active = ob
-    bpy.ops.object.convert(target="MESH")
-    ob = bpy.context.active_object
-    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
-    bm = bmesh.new()
-    bm.from_mesh(ob.data)
-    bmesh.ops.triangulate(bm, faces=bm.faces)
-    bmesh.ops.subdivide_edges(bm, edges=[e for e in bm.edges if e.calc_length() > 0.02], cuts=2, use_grid_fill=False)
-    bm.to_mesh(ob.data)
-    bm.free()
-    sw = ob.modifiers.new("wrap", "SHRINKWRAP")
-    sw.target = torso_ob
-    sw.wrap_method = "PROJECT"
-    sw.use_negative_direction = True
-    sw.use_project_y = True
-    sw.offset = 0.0025
-    bpy.ops.object.modifier_apply(modifier=sw.name)
-    ob.data.materials.append(colour)
-    for p in ob.data.polygons:
-        p.use_smooth = True
-    gs, gc = ob.vertex_groups.new(name="spine"), ob.vertex_groups.new(name="chest")
-    for v in ob.data.vertices:   # follow the shirt's own spine/chest blend
-        w = wb((v.co.z - 1.24) / 0.1, "spine", "chest")
-        gs.add([v.index], w["spine"], "REPLACE")
-        gc.add([v.index], w["chest"], "REPLACE")
-    return ob
-
-
 # --------------------------------------------------------------------------
 # the two characters
 # --------------------------------------------------------------------------
@@ -879,7 +883,7 @@ def keeper_gear_parts():
     glove = mat("keeper_glove", "#e8dcc2", 0.75)
     web = mat("keeper_web", "#c9b48a", 0.8)
     for s, sx in (("L", 1), ("R", -1)):
-        parts += leg_pad(s, sx, pad, strap, buckle, top=0.6, wings=1.55, n_straps=2, rib=0.005)
+        parts += leg_pad(s, sx, pad, strap, buckle, top=0.6, wings=1.55, n_straps=2)
         w = JP("wrist." + s)
         parts.append(limb(w + Vector((0, 0, 0.05)), w + Vector((0, 0, -0.01)), 0.052, 0.058, glove, "hand." + s, overlap=0.0))  # cuff
         parts.append(ellipsoid(w + Vector((0, -0.012, -0.075)), (0.068, 0.058, 0.092), glove, "hand." + s, seg=18, rings=12))  # mitt
@@ -893,25 +897,20 @@ def build_body(kind):
     """kind: 'batsman' or 'fielder'. Returns list of mesh objects (weighted by bone name)."""
     bat = kind == "batsman"
     k = kind + "_"
-    skin = mat("skin", "#9a6644", 0.55)
-    shirt = mat(k + "shirt", "#f0a431" if bat else "#3462d6", 0.82)
-    panel = mat(k + "panel", "#1c2d59" if bat else "#1f3f9e", 0.8)
-    trousers = mat(k + "trousers", "#1c2d59" if bat else "#16244d", 0.82)
-    trim = mat(k + "trim", "#1c2d59" if bat else "#f0c040", 0.7)
-    shoe_up = mat("shoe", "#eeeee9", 0.5)
+    skin = mat("skin", "#a3704b", 0.55)
+    face = mat("face", "#a3704b", 0.5)
+    shirt = mat(k + "shirt", "#eda02c" if bat else "#2f5bc4", 0.86)
+    trousers = mat(k + "trousers", "#1d2c55" if bat else "#1a2849", 0.88)
+    trim = mat(k + "trim", "#1c2d59" if bat else "#f0c040", 0.75)
+    shoe_up = mat("shoe", "#eeeee9", 0.55)
     sole = mat("sole", "#2a2a2a", 0.85)
     accent = mat(k + "shoe_accent", "#1c2d59" if bat else "#f0c040", 0.5)
-    eye = mat("eye", "#1d1410", 0.3)
-    hair = mat("hair", "#17110d", 0.7)
-    parts = []
-
-    t = torso(kind, shirt, trousers, trim, panel)
-    parts.append(t)
+    parts = shirt_parts(kind, shirt, 2400 if bat else 1700)
+    parts += trouser_parts(kind, trousers, 2400 if bat else 1900)
     parts += neck_and_collar(kind, skin, trim)
-    parts += head_parts(skin, eye, hair, with_hair=not bat)
+    parts += head_parts(face, (30, 24) if bat else (28, 22))
     for s, sx in (("L", 1), ("R", -1)):
-        parts.append(arm(kind, s, sx, shirt, trim, skin, long_sleeve=bat))
-        parts.append(leg(kind, s, sx, trousers, None if bat else trim))
+        parts.append(arm(kind, s, sx, skin))
         parts += shoe(s, sx, shoe_up, sole, accent)
         if bat:
             parts += batting_glove(s, sx, mat("glove", "#f4f2ec", 0.8), mat("glove_roll", "#e9e6dd", 0.85), trim)
@@ -919,151 +918,212 @@ def build_body(kind):
         else:
             parts += fielder_hand(s, sx, skin)
     if bat:
-        parts += helmet_parts(mat("helmet", "#16244a", 0.32), mat("grille", "#b7bec6", 0.28, 0.85), mat("strap", "#111111", 0.7))
-        parts += bat_parts(mat("willow", "#e2c38b", 0.5), mat("grip", "#1d1d1d", 0.9), mat("bat_label", "#1c2d59", 0.45), mat("bat_label2", "#f0a431", 0.45))
-        parts.append(shirt_number("7", t, trim))
+        parts += helmet_parts(mat("helmet", "#17264c", 0.32), mat("grille", "#b7bec6", 0.28, 0.85), mat("strap", "#111111", 0.7))
+        parts += bat_parts(mat("willow", "#e2c38b", 0.5), mat("grip", "#1d1d1d", 0.9))
     else:
-        parts += cap_parts(mat("cap", "#16244d", 0.7), trim)
+        parts += cap_parts(mat("cap", "#16244d", 0.85), trim)
     return parts
 
 
-def build_character(kind):
-    rig = build_armature(kind, kind == "batsman")
-    parts = build_body(kind)
+def join(parts, name):
+    """One mesh from many parts; every vertex keeps the position it was tailored in (P0) for the texture painter."""
+    for p in parts:
+        if "P0" not in p.data.attributes:
+            a = p.data.attributes.new("P0", "FLOAT_VECTOR", "POINT")
+            mw = p.matrix_world
+            a.data.foreach_set("vector", np.array([(mw @ v.co)[:] for v in p.data.vertices], np.float32).ravel())
     bpy.ops.object.select_all(action="DESELECT")
     for p in parts:
         p.select_set(True)
     bpy.context.view_layer.objects.active = parts[0]
     bpy.ops.object.join()
-    body = bpy.context.active_object
-    body.name = kind + "_mesh"
-    body.parent = rig
-    mod = body.modifiers.new("rig", "ARMATURE")
-    mod.object = rig
-    EXTRAS[kind] = []
+    ob = bpy.context.active_object
+    ob.name = ob.data.name = name
+    return ob
+
+
+def build_character(kind):
+    rig = build_armature(kind, kind == "batsman")
+    obs = [join(build_body(kind), kind + "_mesh")]
     if kind == "fielder":
-        gp = keeper_gear_parts()
-        bpy.ops.object.select_all(action="DESELECT")
-        for p in gp:
-            p.select_set(True)
-        bpy.context.view_layer.objects.active = gp[0]
-        bpy.ops.object.join()
-        gear = bpy.context.active_object
-        gear.name = "keeper_gear"
-        gear.parent = rig
-        gm = gear.modifiers.new("rig", "ARMATURE")
-        gm.object = rig
-        EXTRAS[kind].append(gear)
-    if BAKE_AO:
-        bake_ao(body, rig, hide=EXTRAS[kind])
-        for e in EXTRAS[kind]:
-            bake_ao(e, rig)
-    for ob in [body] + EXTRAS[kind]:
-        collapse_materials(ob)
-    return rig, body
+        obs.append(join(keeper_gear_parts(), "keeper_gear"))       # its own mesh, shown only on the keeper
+    for ob in obs:
+        ob.parent = rig
+        ob.modifiers.new("rig", "ARMATURE").object = rig
+    EXTRAS[kind] = obs[1:]
+    unwrap(obs)
+    texture(kind, rig, obs)
+    return rig, obs[0]
 
 
 EXTRAS = {}
 BAKE_AO = True
-AO_FLOOR = 0.4      # the darkest crease keeps this much of its colour
+AO_FLOOR = 0.45     # the darkest crease keeps this much of its light
+TEX = 1024
+# share of the texture each material gets: faces are looked at, soles and straps are not
+TEXEL = {"face": 1.9, "willow": 1.15, "sole": 0.45, "grip": 0.5, "strap": 0.4, "pad_strap": 0.5, "keeper_strap": 0.4, "grille": 0.5,
+         "buckle": 0.5, "vent": 0.4, "keeper_pad": 0.75, "keeper_glove": 0.75, "keeper_web": 0.75}
+SKIN = ("skin", "face")   # the rest is kit; two materials share one set of maps
 
 
-FINISHES = {   # name: (roughness, metalness); every material folds into one of these
-    "fin_matte": (0.82, 0.0),     # cloth, pads, grip, soles
-    "fin_satin": (0.55, 0.0),     # skin, shoes, willow
-    "fin_gloss": (0.32, 0.0),     # helmet shell, eyes, bat stickers
-    "fin_metal": (0.3, 0.85),     # grille, buckles
-}
+def unwrap(obs):
+    """Lay every part of the character out on one square."""
+    bpy.ops.object.select_all(action="DESELECT")
+    for ob in obs:
+        ob.select_set(True)
+        if not ob.data.uv_layers:
+            ob.data.uv_layers.new(name="UVMap")
+        while len(ob.data.uv_layers) > 1:
+            ob.data.uv_layers.remove(ob.data.uv_layers[-1])
+    bpy.context.view_layer.objects.active = obs[0]
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.smart_project(angle_limit=math.radians(70), island_margin=0.002)
+    bpy.ops.uv.average_islands_scale()
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for ob in obs:
+        me = ob.data
+        k = np.array([TEXEL.get(m.name, 1.0) for m in me.materials])
+        mi = np.zeros(len(me.polygons), int)
+        me.polygons.foreach_get("material_index", mi)
+        n = np.zeros(len(me.polygons), int)
+        me.polygons.foreach_get("loop_total", n)
+        uv = np.zeros(len(me.loops) * 2, np.float32)
+        me.uv_layers[0].data.foreach_get("uv", uv)
+        uv = uv.reshape(-1, 2) * np.repeat(k[mi], n)[:, None]
+        me.uv_layers[0].data.foreach_set("uv", uv.astype(np.float32).ravel())
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.select_all(action="SELECT")
+    bpy.ops.uv.pack_islands(rotate=True, scale=True, margin_method="FRACTION", margin=0.004)
+    bpy.ops.object.mode_set(mode="OBJECT")
 
 
-def finish_of(m):
-    b = m.node_tree.nodes.get("Principled BSDF")
-    r, mt = b.inputs["Roughness"].default_value, b.inputs["Metallic"].default_value
-    if mt > 0.5:
-        return "fin_metal"
-    return "fin_matte" if r >= 0.7 else "fin_satin" if r >= 0.47 else "fin_gloss"
+def bake_image(obs, kind_, setup=None, samples=1, name="bake", hide=()):
+    """Bake one pass of all the objects into a float image and return it as an array, bottom row first."""
+    sc = bpy.context.scene
+    img = bpy.data.images.new(name, TEX, TEX, float_buffer=True, alpha=False)
+    img.colorspace_settings.name = "Non-Color"
+    img.generated_color = (0, 0, 0, 1)
+    sc.cycles.samples = samples
+    for i, ob in enumerate(obs):
+        for m in ob.data.materials:
+            nt = m.node_tree
+            t = nt.nodes.get("bake_target") or nt.nodes.new("ShaderNodeTexImage")
+            t.name, t.image = "bake_target", img
+            nt.nodes.active = t
+            if setup:
+                setup(m)
+        bpy.ops.object.select_all(action="DESELECT")
+        ob.select_set(True)
+        bpy.context.view_layer.objects.active = ob
+        for h in (hide if i == 0 else ()):
+            h.hide_render = True
+        bpy.ops.object.bake(type=kind_, use_clear=False, margin=4, margin_type="EXTEND")
+        for h in hide:
+            h.hide_render = False
+    px = np.zeros(TEX * TEX * 4, np.float32)
+    img.pixels.foreach_get(px)
+    bpy.data.images.remove(img)
+    return px.reshape(TEX, TEX, 4)[..., :3].astype(float)
 
 
-def collapse_materials(ob):
-    """Each player becomes a handful of draw calls instead of twenty: every face's colour (times the baked
-    occlusion) goes into a per-corner vertex colour, and faces share one material per finish."""
-    me = ob.data
-    ao = me.color_attributes.get("AO")
-    col = me.color_attributes.new("Col", "FLOAT_COLOR", "CORNER")
-    fins = {}
-    for m in me.materials:
-        f = finish_of(m)
-        if f not in fins:
-            fm = bpy.data.materials.get(f)
-            if fm is None:
-                fm = bpy.data.materials.new(f)
-                fm.use_nodes = True
-                bsdf = fm.node_tree.nodes.get("Principled BSDF")
-                bsdf.inputs["Base Color"].default_value = (1, 1, 1, 1)
-                bsdf.inputs["Roughness"].default_value, bsdf.inputs["Metallic"].default_value = FINISHES[f]
-                va = fm.node_tree.nodes.new("ShaderNodeVertexColor")      # so Blender previews show the colours too
-                va.layer_name = "Col"
-                fm.node_tree.links.new(va.outputs["Color"], bsdf.inputs["Base Color"])
-            fins[f] = fm
-    order = list(fins)
-    remap = []
-    for m in me.materials:
-        bc = m.node_tree.nodes.get("Principled BSDF").inputs["Base Color"].default_value
-        remap.append((order.index(finish_of(m)), (bc[0], bc[1], bc[2])))
-    new_idx = []
-    for p in me.polygons:
-        idx, c = remap[p.material_index]
-        for li in p.loop_indices:
-            a = ao.data[me.loops[li].vertex_index].color[0] if ao else 1.0
-            col.data[li].color = (c[0] * a, c[1] * a, c[2] * a, 1.0)
-        new_idx.append(idx)
-    me.materials.clear()                 # (this resets every face to slot 0, so set them again after)
-    for f in order:
-        me.materials.append(fins[f])
-    for p, idx in zip(me.polygons, new_idx):
-        p.material_index = idx
-    if ao:
-        me.color_attributes.remove(ao)
-    me.color_attributes.active_color = me.color_attributes.get("Col")
-
-
-def bake_ao(ob, rig, hide=()):
-    """Bake local ambient occlusion into a vertex colour layer, so creases (under the helmet peak, inside the
-    collar, between pad canes, round the gloves) are darker. The rig is spread first, arms away from the body
-    and the bat out to the side, so only creases that stay creases in play get shaded."""
+def texture(kind, rig, obs):
+    """Bake where every texel is, what it is made of and how sheltered it is; paint the maps from that; and give the
+    character two materials (skin and kit) that share them."""
     addon_utils.enable("cycles", default_set=True)
     sc = bpy.context.scene
     sc.render.engine = "CYCLES"
     sc.cycles.device = "CPU"
-    sc.cycles.samples = 64
     if sc.world is None:
         sc.world = bpy.data.worlds.new("bake_world")
     sc.world.light_settings.distance = 0.1
-    pbs = rig.pose.bones
-    for s, sx in (("L", 1), ("R", -1)):
-        set_rot(pbs["upper_arm." + s], limb_R(0.15, 0.55, sx=sx))
-        set_rot(pbs["thigh." + s], limb_R(0.0, 0.1, sx=sx))
-    if "bat" in pbs:
-        pbs["bat"].matrix = Matrix.Translation((-0.5, 0.0, 0.0)) @ pbs["bat"].matrix
-    bpy.context.view_layer.update()
-    for h in hide:
-        h.hide_render = True
-    me = ob.data
-    ca = me.color_attributes.new("AO", "FLOAT_COLOR", "POINT")
-    me.color_attributes.active_color = ca
-    bpy.ops.object.select_all(action="DESELECT")
-    ob.select_set(True)
-    bpy.context.view_layer.objects.active = ob
-    sc.render.bake.target = "VERTEX_COLORS"
-    bpy.ops.object.bake(type="AO")
-    for h in hide:
-        h.hide_render = False
-    for d in ca.data:
-        v = AO_FLOOR + (1 - AO_FLOOR) * d.color[0]
-        d.color = (v, v, v, 1.0)
-    for pb in pbs:
-        pb.matrix_basis = Matrix.Identity(4)
-    bpy.context.view_layer.update()
+    mats = []
+    for ob in obs:
+        mats += [m for m in ob.data.materials if m not in mats]
+    info = []
+    for m in mats:
+        b = m.node_tree.nodes.get("Principled BSDF")
+        c = np.array(b.inputs["Base Color"].default_value[:3])
+        srgb = np.where(c <= 0.0031308, c * 12.92, 1.055 * np.maximum(c, 1e-9) ** (1 / 2.4) - 0.055)
+        info.append((m.name, srgb, b.inputs["Roughness"].default_value, b.inputs["Metallic"].default_value))
+
+    def emit(m, link):
+        nt = m.node_tree
+        e = nt.nodes.get("emit") or nt.nodes.new("ShaderNodeEmission")
+        e.name = "emit"
+        nt.links.new(e.outputs[0], nt.nodes["Material Output"].inputs["Surface"])
+        for x in list(e.inputs["Color"].links):
+            nt.links.remove(x)
+        link(nt, e)
+
+    def where(nt, e):
+        a, add = nt.nodes.new("ShaderNodeAttribute"), nt.nodes.new("ShaderNodeVectorMath")
+        a.attribute_name = "P0"
+        add.inputs[1].default_value = (1, 1, 1)                   # keeps every baked value positive
+        nt.links.new(a.outputs["Vector"], add.inputs[0])
+        nt.links.new(add.outputs[0], e.inputs["Color"])
+
+    def which(m):
+        v = (mats.index(m) + 1) / 64
+        emit(m, lambda nt, e: setattr(e.inputs["Color"], "default_value", (v, v, v, 1)))
+
+    pos = bake_image(obs, "EMIT", lambda m: emit(m, where)) - 1
+    ids = np.rint(bake_image(obs, "EMIT", which)[..., 0] * 64).astype(int) - 1
+    ao = np.ones((TEX, TEX))
+    if BAKE_AO:
+        # shelter is baked with the limbs spread and the bat held clear, so only creases that stay creases are shaded
+        pbs = rig.pose.bones
+        for s, sx in (("L", 1), ("R", -1)):
+            set_rot(pbs["upper_arm." + s], limb_R(0.15, 0.55, sx=sx))
+            set_rot(pbs["thigh." + s], limb_R(0.0, 0.1, sx=sx))
+        if "bat" in pbs:
+            pbs["bat"].matrix = Matrix.Translation((-0.5, 0.0, 0.0)) @ pbs["bat"].matrix
+        bpy.context.view_layer.update()
+        ao = AO_FLOOR + (1 - AO_FLOOR) * bake_image(obs, "AO", samples=48, hide=obs[1:])[..., 0]
+        for pb in pbs:
+            pb.matrix_basis = Matrix.Identity(4)
+        bpy.context.view_layer.update()
+    print(kind, "texture used:", round(float((ids >= 0).mean()), 2), "triangles:", [sum(len(p.vertices) - 2 for p in ob.data.polygons) for ob in obs])
+    os.makedirs(PREVIEW, exist_ok=True)
+    files = {}
+    for (name, size, q), img in zip((("colour", None, 84), ("normal", None, 78), ("finish", TEX // 2, 78)), tex.paint(kind, pos, ids, ao, info)):
+        files[name] = os.path.join(PREVIEW, f"{kind}_{name}.jpg")
+        tex.save(img, files[name], size, q)
+    maps = {n: bpy.data.images.load(f) for n, f in files.items()}
+    out = {}
+    for name in ("skin", "kit"):
+        m = bpy.data.materials.new(name + "_" + kind)
+        m.use_nodes = True
+        nt = m.node_tree
+        b = nt.nodes.get("Principled BSDF")
+
+        def image(key, data):
+            t = nt.nodes.new("ShaderNodeTexImage")
+            t.image = maps[key]
+            if data:
+                t.image.colorspace_settings.name = "Non-Color"
+            return t.outputs["Color"]
+
+        nt.links.new(image("colour", False), b.inputs["Base Color"])
+        nm, sep = nt.nodes.new("ShaderNodeNormalMap"), nt.nodes.new("ShaderNodeSeparateColor")
+        nt.links.new(image("normal", True), nm.inputs["Color"])
+        nt.links.new(nm.outputs[0], b.inputs["Normal"])
+        nt.links.new(image("finish", True), sep.inputs[0])
+        nt.links.new(sep.outputs["Green"], b.inputs["Roughness"])
+        nt.links.new(sep.outputs["Blue"], b.inputs["Metallic"])
+        out[name] = m
+    for ob in obs:
+        me = ob.data
+        kinds = ["skin" if m.name in SKIN else "kit" for m in me.materials]
+        order = sorted(set(kinds))
+        idx = [order.index(kinds[p.material_index]) for p in me.polygons]
+        me.materials.clear()
+        for n in order:
+            me.materials.append(out[n])
+        me.polygons.foreach_set("material_index", idx)
+        me.attributes.remove(me.attributes["P0"])
+        me.update()
 
 
 # --------------------------------------------------------------------------
@@ -1324,17 +1384,22 @@ def render(path, cam, loc, target=(0, 0, 0.9)):
 CONTACT = 5 / FPS          # every batting shot meets the ball at this time
 RELEASE = 0.55             # bowler lets go of the ball at this time in "bowl"
 
+# waiting for the ball: hips back and bent forward a little, so the arms hang clear of the shirt while the head,
+# feet and pads stay exactly where the hit and LBW checks expect them
+STANCE = P(bat=((-0.03, -0.34, 1.0), (0.0, 0.3, 0.0)), hips=((0.0, 0.04, -0.07), (0.0, 0.0, 0.0)),
+           spine=(0.19, 0.03, 0.0), chest=(0.16, 0.14, 0.0), neck=(-0.026, 0.29, 0.0), head=(0.014, 0.94, 0.08),
+           elbowL=(0.365, -0.23, 0.98), elbowR=(-0.32, -0.02, 0.8))
 BACKLIFT = P(
-    bat=((-0.1, -0.2, 1.24), (0.0, 1.85, 0.0)),
+    bat=((-0.04, -0.32, 1.236), (0.0, 1.85, 0.0)), hips=((0.0, 0.046, -0.07), (0.0, 0.0, 0.0)),
     footL=((0.33, -0.17, 0.05), 0.35),
-    spine=(0.12, -0.04, 0.0), chest=(0.1, -0.12, 0.0), neck=(0.02, 0.4, 0.0), head=(0.06, 1.1, 0.08),
-    elbowL=(0.5, -0.4, 1.25), elbowR=(-0.4, -0.4, 1.15),
+    spine=(0.179, 0.007, 0.0), chest=(0.148, -0.044, 0.0), neck=(-0.034, 0.339, 0.0), head=(0.006, 1.039, 0.08),
+    elbowL=(0.3, -0.2, 1.5), elbowR=(-0.891, -0.6, 1.3),
 )
 
 
 def shot(contact, follow, hold=None, extra=None):
     """Standard shot timeline: backlift -> contact at CONTACT -> follow-through -> hold -> stance."""
-    keys = [(0.0, BACKLIFT), (CONTACT, contact), (0.45, follow), (0.9, hold or follow), (1.4, BAT_BASE)]
+    keys = [(0.0, BACKLIFT), (CONTACT, contact), (0.45, follow), (0.9, hold or follow), (1.4, STANCE)]
     if extra:
         keys += extra
         keys.sort(key=lambda k: k[0])
@@ -1360,8 +1425,8 @@ BACKFOOT = dict(
 )
 
 BATSMAN_CLIPS = {
-    "stance": [(0.0, BAT_BASE), (0.5, P(bat=((0.02, -0.25, 0.97), (0.0, 0.45, 0.0)))), (1.0, BAT_BASE)],
-    "backlift": [(0.0, BAT_BASE), (0.35, BACKLIFT), (0.5, BACKLIFT)],
+    "stance": [(0.0, STANCE), (0.5, P(STANCE, bat=((-0.03, -0.34, 1.02), (0.0, 0.42, 0.0)))), (1.0, STANCE)],
+    "backlift": [(0.0, STANCE), (0.35, BACKLIFT), (0.5, BACKLIFT)],
     "straight": shot(
         P(bat=((0.34, -0.3, 0.86), (0.0, -0.12, 0.05)), footL=((0.68, -0.2, 0.03), 0.55), **FRONT),
         P(bat=((0.3, -0.12, 1.4), (0.0, -2.5, 0.1)), footL=((0.68, -0.2, 0.03), 0.55), **THRU),
@@ -1403,7 +1468,7 @@ BATSMAN_CLIPS = {
     "leave": [(0.0, BACKLIFT),
               (0.25, P(bat=((0.0, -0.05, 1.52), (0.0, 1.0, 0.0)), elbowL=(0.4, -0.3, 1.6), elbowR=(-0.3, -0.3, 1.6), head=(0.08, 1.1, 0.1))),
               (0.8, P(bat=((0.0, -0.05, 1.52), (0.0, 1.0, 0.0)), elbowL=(0.4, -0.3, 1.6), elbowR=(-0.3, -0.3, 1.6), head=(0.08, 1.1, 0.1))),
-              (1.2, BAT_BASE)],
+              (1.2, STANCE)],
 }
 
 # ---------------- more shots ----------------
@@ -1507,7 +1572,7 @@ BATSMAN_CLIPS.update({
         P(bat=((0.35, -0.3, 0.55), (0.0, -1.25, 0.0)), **SCOOP_BODY),
         P(bat=((0.2, -0.28, 0.95), (0.0, -2.6, 0.0)), **dict(SCOOP_BODY, head=(0.0, 0.6, 0.0))),
         None),
-    "duck": [(0.0, BACKLIFT), (0.18, DUCK), (0.7, DUCK), (1.2, BAT_BASE)],
+    "duck": [(0.0, BACKLIFT), (0.18, DUCK), (0.7, DUCK), (1.2, STANCE)],
 })
 
 RUN_BAT = dict(
@@ -1688,10 +1753,41 @@ def export(kind, rig, body):
     bpy.ops.export_scene.gltf(
         filepath=path, export_format="GLB", use_selection=True,
         export_animations=True, export_animation_mode="NLA_TRACKS", export_force_sampling=True,
-        export_def_bones=False, export_yup=True, export_apply=False, export_morph=False, export_vertex_color="ACTIVE",
+        export_def_bones=False, export_yup=True, export_apply=False, export_morph=False, export_vertex_color="NONE",
         export_optimize_animation_size=True, export_reset_pose_bones=True,
     )
+    round_floats(path)
     return path
+
+
+def round_floats(path, bits=10):
+    """Round the model's numbers to about 1 part in 8000 (a fifth of a millimetre at head height), so the page
+    compresses better. Key times and the skeleton's bind matrices stay exact."""
+    raw = open(path, "rb").read()
+    n = struct.unpack("<I", raw[12:16])[0]
+    j, data = json.loads(raw[20:20 + n]), bytearray(raw[28 + n:])
+    use = set()
+    for m in j["meshes"]:
+        for p in m["primitives"]:
+            use |= set(p["attributes"].values())
+    for a in j["animations"]:
+        use |= {s["output"] for s in a["samplers"]}
+    for i in use:
+        a = j["accessors"][i]
+        if a["componentType"] != 5126:
+            continue
+        v = j["bufferViews"][a["bufferView"]]
+        k = a["count"] * {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[a["type"]]
+        arr = np.frombuffer(data, np.uint32, k, v.get("byteOffset", 0) + a.get("byteOffset", 0))
+        arr[:] = (arr + (1 << (bits - 1))) & (0xFFFFFFFF << bits & 0xFFFFFFFF)
+        if "min" in a:
+            f = arr.view(np.float32).reshape(a["count"], -1)
+            a["min"], a["max"] = [float(x) for x in f.min(0)], [float(x) for x in f.max(0)]
+    js = json.dumps(j, separators=(",", ":")).encode()
+    js += b" " * (-len(js) % 4)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<4sIIII", b"glTF", 2, 28 + len(js) + len(data), len(js), 0x4E4F534A) + js)
+        f.write(struct.pack("<II", len(data), 0x004E4942) + data)
 
 
 def contact_sheet(frames, path, cols):
@@ -1764,8 +1860,8 @@ if __name__ == "__main__":
         else:
             views = [((2.6, -3.4, 1.3), (0.0, 0.0, 0.8))]
         preview_clips(kind, rig, ranges, names, times, views)
-    else:
-        for kind in ("batsman", "fielder"):
+    else:   # export both, or just the one named: players.py export fielder
+        for kind in sys.argv[2:] or ("batsman", "fielder"):
             reset()
             rig, body, C, ranges = build_animated(kind)
             bake_and_split(rig, ranges)

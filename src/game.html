@@ -24,6 +24,8 @@ html,body{height:100%}
 body{margin:0;background:var(--night);color:var(--chalk);font-family:var(--f-ui);font-size:15px;overflow:hidden;-webkit-user-select:none;user-select:none;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 #stage{position:fixed;inset:0}
 #stage canvas{display:block;width:100%;height:100%}
+/* a lens-like fall-off toward the corners */
+#stage::after{content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(ellipse 78% 82% at 50% 52%,transparent 55%,rgba(2,8,12,.42) 100%)}
 
 /* ---------- HUD ---------- */
 .hud-top{position:fixed;left:0;right:0;top:0;padding:calc(env(safe-area-inset-top,0px) + 14px) 16px 0;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;pointer-events:none}
@@ -482,7 +484,7 @@ stage.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x050c10);
 const lin = hex => new THREE.Color(hex).convertSRGBToLinear();      // colours are written in sRGB, lit in linear
-scene.fog = new THREE.Fog(lin(0x0b1a21), 120, 330);
+scene.fog = new THREE.Fog(lin(0x2a3f45), 50, 460);       // floodlit haze: far grass and boards lose a little contrast
 const camera = new THREE.PerspectiveCamera(50, 1, 0.05, 1200);
 
 /* Frame the picture in the space the controls leave free: on a phone the touch pad covers the bottom,
@@ -541,12 +543,13 @@ function sampleGfx(rawDt) {
 /* ---- floodlights: four towers on the diagonals. The one behind the striker's right shoulder casts
    real shadows over the pitch; the other three fill in, and the sky and grass bounce a little back. ---- */
 const TOWERS = [0, 1, 2, 3].map(k => { const a = Math.PI / 4 + k * Math.PI / 2; return new THREE.Vector3(Math.cos(a) * 128, 60, PITCH_C + Math.sin(a) * 128); });
-scene.add(new THREE.HemisphereLight(lin(0x8fa6c8), lin(0x2f6a35), 0.3));
-const key = new THREE.DirectionalLight(lin(0xfff3e0), 1.25);
+scene.add(new THREE.HemisphereLight(lin(0x8fa6c8), lin(0x3d5a2c), 0.3));
+const key = new THREE.DirectionalLight(lin(0xfff6ea), 1.1);
 const keyAim = new THREE.Vector3(0, 0, -9);
 key.position.copy(TOWERS[0]).sub(keyAim).normalize().multiplyScalar(90).add(keyAim);
 key.target.position.copy(keyAim); scene.add(key, key.target);
-[[1, 0.42], [2, 0.36], [3, 0.42]].forEach(([k, s]) => {
+const FILL = [[1, 0.52], [2, 0.46], [3, 0.52]];
+FILL.forEach(([k, s]) => {
   const l = new THREE.DirectionalLight(lin(0xf4f1ff), s); l.position.copy(TOWERS[k]).sub(keyAim); scene.add(l);
 });
 {
@@ -588,12 +591,37 @@ const skyTex = canvasTex(8, 256, (g, w, h) => {
 const sky = new THREE.Mesh(new THREE.SphereGeometry(700, 32, 16), basic({ map: skyTex, side: THREE.BackSide, fog: false }));
 sky.position.set(0, 0, PITCH_C); scene.add(sky);
 
-/* outfield with mown stripes */
+/* outfield: mown stripes with soft edges, patchy growth, the square with its used strips either side of the
+   pitch, and worn run-ups. The canvas covers the whole disc, bowler's end at the top, about 15 cm to a pixel. */
+const GROUND_R = BOUNDARY_R + 16;
 const grassTex = canvasTex(1024, 1024, (g, w, h) => {
-  const n = 22;
-  for (let i = 0; i < n; i++) { g.fillStyle = i % 2 ? '#2a7533' : '#33893e'; g.fillRect(i * w / n, 0, w / n + 1, h); }
-  const r = rng(7);
-  for (let i = 0; i < 14000; i++) { g.fillStyle = r() < 0.5 ? `rgba(0,0,0,${0.03 + r() * 0.05})` : `rgba(255,255,230,${0.02 + r() * 0.04})`; g.fillRect(r() * w, r() * h, 2, 2); }
+  const n = 22, r = rng(7), X = x => (x / GROUND_R + 1) / 2 * w, Y = z => ((z - PITCH_C) / GROUND_R + 1) / 2 * h, M = w / (2 * GROUND_R);
+  g.fillStyle = '#366325'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < n; i++) {
+    const x = i * w / n, gr = g.createLinearGradient(x, 0, x + w / n, 0), c = i % 2 ? '20,48,14' : '92,136,54', k = i % 2 ? 0.34 : 0.2;
+    gr.addColorStop(0, `rgba(${c},0)`); gr.addColorStop(0.09, `rgba(${c},${k})`); gr.addColorStop(0.91, `rgba(${c},${k})`); gr.addColorStop(1, `rgba(${c},0)`);
+    g.fillStyle = gr; g.fillRect(x, 0, w / n + 1, h);
+  }
+  const blob = (x, y, rx, ry, col, k) => {
+    g.save(); g.translate(x, y); g.scale(1, ry / rx);
+    const gr = g.createRadialGradient(0, 0, 0, 0, 0, rx); gr.addColorStop(0, `rgba(${col},${k})`); gr.addColorStop(1, `rgba(${col},0)`);
+    g.fillStyle = gr; g.fillRect(-rx, -rx, rx * 2, rx * 2); g.restore();
+  };
+  // growth is never even: broad lush and dry areas, then smaller ones
+  const tones = ['18,46,12', '110,122,50', '66,100,32', '30,62,20'];
+  for (let i = 0; i < 90; i++) blob(r() * w, r() * h, 40 + r() * 90, 30 + r() * 70, tones[(r() * 4) | 0], 0.05 + r() * 0.09);
+  for (let i = 0; i < 900; i++) blob(r() * w, r() * h, 3 + r() * 11, 3 + r() * 9, tones[(r() * 4) | 0], 0.06 + r() * 0.12);
+  // the square: closer-cut, drier turf with older pitches at different stages of recovery
+  const top = Y(FAR_Z - 2.4), len = Y(2.4) - top;
+  g.fillStyle = 'rgba(118,136,66,.12)'; g.fillRect(X(-13.7), top, 27.4 * M, len);
+  [[-4, 0.14], [-3, 0.05], [-2, 0.1], [-1, 0.24], [1, 0.12], [2, 0.27], [3, 0.06], [4, 0.13]].forEach(([k, a]) => {
+    g.fillStyle = `rgba(160,142,92,${a})`; g.fillRect(X(k * 3.05 - 1.42), top + 3, 2.84 * M, len - 6);
+  });
+  for (let i = 0; i < 260; i++) blob(X((r() - 0.5) * 27), top + r() * len, 2 + r() * 5, 2 + r() * 7, r() < 0.5 ? '70,98,40' : '150,134,84', 0.1 + r() * 0.16);
+  // run-ups worn by the bowlers, and the patch where the keeper stands
+  blob(X(0.7), Y(FAR_Z - 5), 1.5 * M, 6 * M, '142,122,74', 0.5); blob(X(0.7), Y(FAR_Z - 13), 1.4 * M, 8 * M, '128,120,66', 0.32);
+  blob(X(-0.7), Y(5), 1.5 * M, 6 * M, '142,122,74', 0.36); blob(X(0), Y(3.6), 1.6 * M, 1.4 * M, '142,122,74', 0.3);
+  for (let i = 0; i < 15000; i++) { g.fillStyle = r() < 0.5 ? `rgba(8,20,4,${0.04 + r() * 0.08})` : `rgba(186,190,112,${0.03 + r() * 0.06})`; g.fillRect(r() * w, r() * h, 1 + r() * 1.5, 1 + r() * 2); }
 });
 // a tile of grass blades, drawn wrapped at the edges so it repeats without seams
 function wrapStroke(g, w, h, x, y, sw, sh) { for (const dx of [0, -w, w]) for (const dy of [0, -h, h]) g.fillRect(x + dx, y + dy, sw, sh); }
@@ -617,9 +645,9 @@ function addGroundDetail(mat, tex, scale, amount) {
           diffuseColor.rgb *= mix(1.0, d, ${amount.toFixed(2)}); }`);
   };
 }
-const groundMat = std(0xffffff, 0.95, 0, { map: grassTex, envMapIntensity: 0.35 });
-addGroundDetail(groundMat, grassDetail, 0.9, 0.55);
-const ground = new THREE.Mesh(new THREE.CircleGeometry(BOUNDARY_R + 16, 96), groundMat);
+const groundMat = std(0xffffff, 0.95, 0, { map: grassTex, envMapIntensity: 0.3 });
+addGroundDetail(groundMat, grassDetail, 0.9, 0.8);
+const ground = new THREE.Mesh(new THREE.CircleGeometry(GROUND_R, 96), groundMat);
 ground.receiveShadow = true;
 ground.rotation.x = -Math.PI / 2; ground.position.set(0, 0, PITCH_C); scene.add(ground);
 
@@ -838,7 +866,7 @@ const boards = {
 }
 
 /* stands + crowd: spectators drawn seat by seat, animated in a shader so they bob, jump and do the wave */
-const CROWD = { cols: 116, rows: 32, reps: 9 };
+const CROWD = { cols: 116, rows: 32, reps: 9, block: 29 };          // a stairway every 29 seats
 const crowdTex = canvasTex(2048, 512, (g, w, h) => {
   const r = rng(21), cw = w / CROWD.cols, ch = h / CROWD.rows;
   const shirts = ['#f0a431', '#f0a431', '#f4b84a', '#3462d6', '#3462d6', '#2c55c0', '#f2f2ee', '#e9e6dc', '#c8453c', '#2e8b57', '#6b4fa0', '#1b1f24', '#d86aa0', '#3aa6c8', '#8a8f96'];
@@ -850,6 +878,10 @@ const crowdTex = canvasTex(2048, 512, (g, w, h) => {
     g.fillStyle = 'rgba(255,255,255,.05)'; g.fillRect(0, y0 + ch - 1.5, w, 1.5);             // step edge
     for (let col = 0; col < CROWD.cols; col++) {
       const x0 = col * cw, cx = x0 + cw / 2, v = r();
+      if (col % CROWD.block === 0) {                            // stairs between the blocks
+        g.fillStyle = '#39434a'; g.fillRect(x0, y0, cw, ch); g.fillStyle = '#5a666d'; g.fillRect(x0, y0 + ch * 0.45, cw, 1.5); g.fillRect(x0, y0 + ch - 1.5, cw, 1.5);
+        continue;
+      }
       if (v < 0.07) { g.fillStyle = r() < 0.5 ? '#5a1f22' : '#1f3558'; g.fillRect(x0 + cw * 0.18, y0 + ch * 0.45, cw * 0.64, ch * 0.5); continue; }   // empty seat
       const shirt = shirts[(r() * shirts.length) | 0], skin = skins[(r() * skins.length) | 0];
       g.fillStyle = shirt;
@@ -871,10 +903,10 @@ crowdTex.wrapS = THREE.RepeatWrapping;
 const standsMat = new THREE.ShaderMaterial({
   side: THREE.BackSide,
   uniforms: { map: { value: crowdTex }, time: { value: 0 }, excite: { value: 0.12 }, waveC: { value: 0 }, waveAmp: { value: 0 },
-              cols: { value: CROWD.cols }, rows: { value: CROWD.rows }, reps: { value: CROWD.reps } },
+              cols: { value: CROWD.cols }, rows: { value: CROWD.rows }, reps: { value: CROWD.reps }, block: { value: CROWD.block } },
   vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
   fragmentShader: `
-    uniform sampler2D map; uniform float time, excite, waveC, waveAmp, cols, rows, reps; varying vec2 vUv;
+    uniform sampler2D map; uniform float time, excite, waveC, waveAmp, cols, rows, reps, block; varying vec2 vUv;
     float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
     void main(){
       vec2 uv = vec2(vUv.x * reps, vUv.y);
@@ -885,10 +917,20 @@ const standsMat = new THREE.ShaderMaterial({
       float jump = max(0.0, sin(time * (5.5 + 4.0 * h) + h * 40.0));
       float sway = sin(time * 1.3 + h * 20.0) * 0.08;
       float amt = clamp(excite * (0.25 + 0.75 * step(0.3, h)), 0.0, 1.0) * jump + wave + sway * (0.3 + excite);
+      amt *= step(0.5, mod(cell.x, block));                    // the stairs stay put
       uv.y -= amt * 0.42 / rows;
-      vec3 c = texture2D(map, uv).rgb;
-      float light = mix(1.05, 0.55, vUv.y) * (0.9 + 0.25 * wave);
-      gl_FragColor = vec4(c * light, 1.0);
+      vec3 c = texture2D(map, uv, 0.6).rgb;                    // a touch soft: the eye belongs on the pitch
+      // the floodlights point at the grass, so the stands sit in spill light: dim, muted and uneven from block to block
+      float grey = dot(c, vec3(0.3, 0.59, 0.11)), b = hash(vec2(floor(cell.x / block), floor(vUv.y * 2.0 + 0.06)));
+      c = mix(vec3(grey), c, 0.72) * vec3(1.0, 0.98, 0.98);
+      float light = mix(0.82, 0.36, smoothstep(0.0, 1.0, vUv.y)) * (0.82 + 0.3 * b) * (0.82 + 0.36 * h) * (1.0 + 0.5 * wave + 0.25 * excite);
+      c *= light;
+      // two tiers: a dark concourse behind a pale fascia
+      float v = vUv.y, gap = smoothstep(0.462, 0.468, v) * (1.0 - smoothstep(0.515, 0.521, v)), rail = smoothstep(0.462, 0.466, v) * (1.0 - smoothstep(0.478, 0.482, v));
+      c = mix(c, vec3(0.02, 0.03, 0.036), gap); c = mix(c, vec3(0.2, 0.24, 0.26), rail);
+      c *= 1.0 - 0.45 * smoothstep(0.42, 0.46, v) * (1.0 - step(0.462, v));             // shade under the upper tier
+      c += vec3(0.032, 0.044, 0.05) * (0.55 + 0.45 * v);                                // haze hanging in the light
+      gl_FragColor = vec4(c, 1.0);
     }`,
 });
 const stands = new THREE.Mesh(new THREE.CylinderGeometry(118, 80, 30, 96, 1, true), standsMat);
@@ -930,7 +972,7 @@ const flags = [];
     const [a, b] = designs[i % designs.length];
     const tex = canvasTex(64, 40, (g, w, h) => { g.fillStyle = a; g.fillRect(0, 0, w, h); g.fillStyle = b; g.fillRect(0, h * 0.38, w, h * 0.24); });
     const geo = new THREE.PlaneGeometry(3.2, 1.9, 12, 1); geo.translate(1.6, 0, 0);
-    const m = new THREE.Mesh(geo, basic({ map: tex, side: THREE.DoubleSide, color: 0xd8d8d8 }));
+    const m = new THREE.Mesh(geo, basic({ map: tex, side: THREE.DoubleSide, color: 0x9a9a9a }));
     const th = (i / 20) * Math.PI * 2 + r() * 0.2, rad = lerp(80, 118, 0.1) - 1.5, y = 3.2 + r() * 2;
     m.position.set(rad * Math.sin(th), y, PITCH_C + rad * Math.cos(th));
     m.lookAt(0, y, PITCH_C);
@@ -978,6 +1020,7 @@ const glowTex = canvasTex(128, 128, (g, w, h) => {
 // a grid of lamps and a catwalk. All four towers are one mesh, and all their lamps another.
 {
   const steel = [], lamps = [], glowMat = new THREE.SpriteMaterial({ map: glowTex, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, transparent: true, toneMapped: false });
+  const haloMat = glowMat.clone(); haloMat.opacity = 0.3;
   TOWERS.forEach(t => {
     steel.push({ geo: new THREE.CylinderGeometry(0.7, 1.4, 58, 12), m: at(t.x, 29, t.z), color: 0x1a272d });
     for (const y of [20, 40]) steel.push({ geo: new THREE.CylinderGeometry(2.2, 2.2, 0.3, 16), m: at(t.x, y, t.z), color: 0x26343b });
@@ -995,6 +1038,8 @@ const glowTex = canvasTex(128, 128, (g, w, h) => {
     }
     const glow = new THREE.Sprite(glowMat);
     glow.scale.set(60, 60, 1); glow.position.copy(t); scene.add(glow);
+    const halo = new THREE.Sprite(haloMat);                                   // light caught in the damp night air
+    halo.scale.set(300, 230, 1); halo.position.copy(t).setZ(t.z - PITCH_C).multiplyScalar(1.7); halo.position.z += PITCH_C; scene.add(halo);      // well behind the stands, so it only lights the sky
   });
   scene.add(new THREE.Mesh(mergeParts(steel), std(0xffffff, 0.6, 0.4, { vertexColors: true, side: THREE.DoubleSide })));
   scene.add(new THREE.Mesh(mergeParts(lamps), basic({ color: 0xfff6e0 })));
@@ -1007,7 +1052,7 @@ function buildEnvironment() {
   env.add(new THREE.Mesh(new THREE.SphereGeometry(200, 24, 12), new THREE.MeshBasicMaterial({ map: skyTex, side: THREE.BackSide })));
   const st = new THREE.Mesh(new THREE.CylinderGeometry(118, 80, 30, 48, 1, true), new THREE.MeshBasicMaterial({ color: lin(0x2a3540), side: THREE.BackSide }));
   st.position.y = 15; env.add(st);
-  const gr = new THREE.Mesh(new THREE.CircleGeometry(120, 32), new THREE.MeshBasicMaterial({ color: lin(0x3c8a46) }));
+  const gr = new THREE.Mesh(new THREE.CircleGeometry(120, 32), new THREE.MeshBasicMaterial({ color: lin(0x466a32) }));
   gr.rotation.x = -Math.PI / 2; env.add(gr);
   TOWERS.forEach(t => {
     const b = new THREE.Mesh(new THREE.BoxGeometry(16, 9, 1), new THREE.MeshBasicMaterial({ color: new THREE.Color(1, 0.96, 0.88).multiplyScalar(16) }));
@@ -1024,7 +1069,7 @@ try { scene.environment = buildEnvironment(); } catch (e) { console.warn('no env
 // Canvas y runs from the far (bowler's) end at the top to the striker's end at the bottom.
 function drawPitch(g, w, h, height) {
   const r = rng(3), H = v => height ? `rgba(${v},${v},${v},` : null;
-  g.fillStyle = height ? '#808080' : '#c6a96f'; g.fillRect(0, 0, w, h);
+  g.fillStyle = height ? '#808080' : '#bda06a'; g.fillRect(0, 0, w, h);
   // clay grain
   for (let i = 0; i < 26000; i++) {
     const dark = r() < 0.55, a = 0.04 + r() * 0.09;
@@ -1190,6 +1235,44 @@ function loadModels() {
 }
 
 const blobTex = shadowTex;
+/* Under four floodlight towers everyone has four long, soft shadows. The strongest one is a real shadow map for players
+   near the pitch (High only); all the others are soft silhouettes laid on the grass, drawn together in one call. */
+const actors = [];
+const lightShadows = (() => {
+  const MAX = 64, geo = new THREE.PlaneGeometry(1, 1); geo.rotateX(-Math.PI / 2); geo.translate(0, 0, -0.5);     // feet at the origin, reaching along -z
+  const alpha = new THREE.InstancedBufferAttribute(new Float32Array(MAX), 1); alpha.setUsage(THREE.DynamicDrawUsage); geo.setAttribute('alpha', alpha);
+  // a standing figure, sharp at the feet and more blurred toward the head
+  const tex = canvasTex(64, 128, (g, w, h) => {
+    const dab = (x, y, rx, ry, k) => { g.save(); g.translate(x, y); g.scale(1, ry / rx); const gr = g.createRadialGradient(0, 0, 0, 0, 0, rx);
+      gr.addColorStop(0, `rgba(0,0,0,${k})`); gr.addColorStop(0.5, `rgba(0,0,0,${k * 0.62})`); gr.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = gr; g.fillRect(-rx, -rx, rx * 2, rx * 2); g.restore(); };
+    for (let i = 0; i < 9; i++) { const k = i / 8; dab(w / 2 - 7 + k * 2, h - 6 - k * 48, 7 + k * 3, 9, 0.5); dab(w / 2 + 7 - k * 2, h - 6 - k * 48, 7 + k * 3, 9, 0.5); }   // legs
+    dab(w / 2, h * 0.42, 20, 32, 0.95); dab(w / 2, h * 0.3, 24, 16, 0.55); dab(w / 2, h * 0.12, 11, 13, 0.7);                                                                 // trunk, shoulders, head
+  }, null, true);
+  const mat = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, uniforms: { map: { value: tex } },
+    vertexShader: `attribute float alpha; varying vec2 vUv; varying float vA; void main(){ vUv = uv; vA = alpha; gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `uniform sampler2D map; varying vec2 vUv; varying float vA; void main(){ gl_FragColor = vec4(0.0, 0.012, 0.004, texture2D(map, vUv).a * vA * mix(1.0, 0.55, vUv.y)); }`,
+  });
+  const mesh = new THREE.InstancedMesh(geo, mat, MAX); mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  mesh.frustumCulled = false; mesh.count = 0; mesh.renderOrder = 1; scene.add(mesh);
+  const o = new THREE.Object3D();
+  return {
+    update() {
+      let n = 0; const high = gfx.level === 'high';
+      for (const a of actors) {
+        const x = a.root.position.x, z = a.root.position.z, head = a.bone('head'), top = head ? clamp(head.matrixWorld.elements[13] + 0.2, 0.5, 2.4) : 1.8;
+        const mapped = high && a.casts && Math.abs(x) < 4.5 && z > FAR_Z - 2.5 && z < 5;      // inside the shadow map
+        for (let k = 0; k < 4 && n < MAX; k++) {
+          if (k === 0 && mapped) continue;
+          const dx = x - TOWERS[k].x, dz = z - TOWERS[k].z, d = Math.hypot(dx, dz);
+          o.position.set(x, 0.0125, z); o.rotation.set(0, Math.atan2(-dx, -dz), 0); o.scale.set(1.15, 1, top * d / TOWERS[k].y); o.updateMatrix();
+          mesh.setMatrixAt(n, o.matrix); alpha.array[n++] = (k === 0 ? 0.52 : 0.27) * a.opacity;
+        }
+      }
+      mesh.count = n; mesh.instanceMatrix.needsUpdate = true; alpha.needsUpdate = true;
+    },
+  };
+})();
 class Actor {
   constructor(kind, modelYaw, opts) {
     const src = models[kind];
@@ -1205,6 +1288,7 @@ class Actor {
     if (opts && opts.fade)                                             // own materials so this one can fade out
       this.model.traverse(o => { if (o.isMesh) o.material = Array.isArray(o.material) ? o.material.map(m => m.clone()) : o.material.clone(); });
     this.mirror.add(this.model); this.root.add(this.mirror); scene.add(this.root);
+    this.casts = !!(opts && opts.shadow); actors.push(this);
     this.blob = opts && opts.shadow ? 0.32 : 0.55;      // a light contact shadow under players who cast a real one
     this.shadow = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 1.1), basic({ map: blobTex, transparent: true, opacity: this.blob, depthWrite: false }));
     this.shadow.rotation.x = -Math.PI / 2; this.shadow.position.y = 0.01; scene.add(this.shadow);
@@ -3624,6 +3708,7 @@ function tick(ms) {
       f.actor.setOpacity(lerp(f.actor.opacity, near ? 0.16 : 1, 1 - Math.exp(-wallDt * 8)));
     });
     fielders.forEach(f => { if (f.actor && f !== bowlerFielder) f.actor.update(dt); });
+    lightShadows.update();
   }
   updateStumps(nearStumps, dt);
   if ((fm.frame++ % 3) === 0) drawFieldMap();

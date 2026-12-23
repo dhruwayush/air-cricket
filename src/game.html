@@ -190,6 +190,64 @@ fieldset:disabled .seg label{opacity:.45;cursor:default}
   .pad .shot button{font-size:12px;white-space:nowrap}
   .board-row{gap:10px;font-size:13px}
 }
+/* ---------- a phone held sideways: one cluster of buttons under each thumb, nothing in the middle ----------
+   Left: step, loft and the sweeps. Right: the nine-way shot pad. The score and speed boxes shrink into the top corners,
+   the timing gauge stands beside the left cluster and calls go across the top. resize() knows the pad is split from display:contents. */
+@media (pointer:coarse) and (orientation:landscape) and (max-height:600px){
+  :root{
+    --sl:calc(env(safe-area-inset-left,0px) + 10px); --sr:calc(env(safe-area-inset-right,0px) + 10px);
+    --sb:calc(env(safe-area-inset-bottom,0px) + 10px);
+    --bw:clamp(58px,9.2vw,84px); --bh:clamp(40px,12.5vh,56px);
+  }
+  .bottom{padding:0}
+  .pad{display:contents}
+  .pad-top,.pad .shot{position:fixed;bottom:var(--sb);gap:6px;grid-auto-rows:var(--bh)}
+  .pad-top{left:var(--sl);grid-template-columns:repeat(2,var(--bw))}
+  .pad .shot{right:var(--sr);grid-template-columns:repeat(3,var(--bw))}
+  .pad button,.pad .shot button{padding:2px;font-size:clamp(10px,1.45vw,13px);line-height:1.15;letter-spacing:.01em;white-space:normal}
+  .pad-top [data-step="-1"]{order:1} .pad-top [data-step="1"]{order:2} .pad-top [data-act]{order:3}
+  .pad-top [data-family="sweep"]{order:4} .pad-top [data-family="reverse"]{order:5} .pad-top [data-family="scoop"]{order:6}
+  .pad-top button{background:rgba(6,19,24,.7)}
+  .cam-on .pad-top{display:none}
+  .cam-panel{left:var(--sl);bottom:var(--sb);width:min(150px,22vw)}
+
+  .hud-top{padding:calc(env(safe-area-inset-top,0px) + 8px) var(--sr) 0 var(--sl);gap:8px}
+  .board{box-sizing:border-box;min-width:0;max-width:204px;padding:6px 9px 7px;display:grid;grid-template-columns:auto auto;column-gap:8px;align-items:center}
+  .board-top,.strip,.chips{grid-column:1/-1}
+  .board-top{font-size:10px;line-height:1.1;letter-spacing:.08em}
+  .score{font-size:29px;margin-top:2px}
+  .board-row{flex-direction:column;gap:0;margin-top:2px;font-size:11.5px;line-height:1.25;text-align:right}
+  .strip{gap:3px;margin-top:4px;min-height:18px;max-width:186px}
+  .strip span{width:18px;height:18px;font-size:11px}
+  .strip .bx{min-width:18px;padding:0 3px;font-size:10px}
+  .chips{margin-top:5px;gap:4px;flex-wrap:nowrap}
+  .chip{font-size:9px;letter-spacing:.05em;padding:2px 6px;white-space:nowrap}
+
+  .right-col{display:grid;grid-template-columns:auto auto;gap:6px;justify-items:end;align-items:start}
+  .gun{order:2;padding:5px 9px}
+  .gun-k,.gun-len{font-size:10px;line-height:1.25}
+  .gun-k{letter-spacing:.06em;max-width:118px}
+  .gun-len{max-width:104px}
+  .gun-v{font-size:19px;line-height:1.05}
+  .gun-v small{font-size:11px}
+  .gun-call{margin-top:3px;font-size:12px;padding:3px 7px}
+  .btn-row{order:1;flex-direction:column}
+  .menu-btn{font-size:11px;padding:0 9px;min-height:30px}
+  .fieldmap{order:3;grid-column:1/-1;padding:4px;gap:2px}
+  .fieldmap canvas{width:clamp(52px,calc(100vh - 3*var(--bh) - 152px - var(--sb) - env(safe-area-inset-top,0px)),110px);height:clamp(52px,calc(100vh - 3*var(--bh) - 152px - var(--sb) - env(safe-area-inset-top,0px)),110px)}
+  .fm-name{font-size:9px;line-height:1.1;letter-spacing:.03em;max-width:max(84px,calc(100vh - 3*var(--bh) - 160px))}
+
+  .vmeter{left:calc(var(--sl) + 2*var(--bw) + 18px);top:auto;bottom:var(--sb);gap:4px}
+  .track{height:calc(3*var(--bh) - 38px)}
+  .vm-end{font-size:9px;padding:2px 4px}
+  .vm-label{left:calc(100% + 5px);padding:3px 5px;font-size:11px}
+
+  .callout{left:calc(var(--sl) + 210px);right:calc(var(--sr) + 212px);top:calc(env(safe-area-inset-top,0px) + 8px)}
+  .callout-main,.callout.c-quiet .callout-main,.callout.c-free .callout-main{font-size:clamp(22px,4.4vw,44px)}
+  .callout-sub{margin-top:3px;font-size:13px;line-height:1.2}
+}
+@media (pointer:coarse) and (orientation:landscape) and (max-height:350px){ .fm-name{display:none} }
+@media (pointer:coarse) and (orientation:landscape) and (max-width:620px){ .vm-label{left:50%;transform:translate(-50%,-125%)} }     /* rides above the needle, clear of the pitch */
 @media (prefers-reduced-motion:reduce){ .callout.pop .callout-main{animation:none} .needle,.vm-label{transition:none} .gun-call{animation:none} }
 </style>
 
@@ -498,9 +556,10 @@ function resize() {
   const w = stage.clientWidth || window.innerWidth, h = stage.clientHeight || window.innerHeight;
   renderer.setSize(w, h, false);
   const pad = document.getElementById('pad');
-  view.padOn = !!pad && getComputedStyle(pad).display !== 'none';
-  const bottom = view.padOn ? pad.getBoundingClientRect().height + 22 : 0;
-  const top = view.padOn ? Math.min(h * 0.1, 90) : 0;
+  const shown = pad ? getComputedStyle(pad).display : 'none', split = shown === 'contents';   // split: a phone held sideways, buttons in the corners
+  view.padOn = shown !== 'none';
+  const bottom = view.padOn && !split ? pad.getBoundingClientRect().height + 22 : 0;
+  const top = view.padOn && !split ? Math.min(h * 0.1, 90) : 0;
   const free = Math.max(160, h - bottom - top), shift = (bottom - top) / 2;
   view.bottom = bottom;
   const vFree = Math.max(36, 2 * Math.atan(Math.tan(13.5 * DEG) * free / w) / DEG);
@@ -3022,6 +3081,7 @@ function startInnings(m) {
   if (camOn) cam.attach($('cam-view'));
   if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
   updateHUD(); updateChips();
+  document.body.classList.toggle('cam-on', !$('cam-panel').hidden);      // the camera picture takes the left thumb's place in landscape
   if (live) saveLive();                                // so leaving again doesn't add a second dot
   const res = inningsOver();
   if (res) showEnd(res); else nextBall();

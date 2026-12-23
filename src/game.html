@@ -517,6 +517,7 @@ window.addEventListener('orientationchange', () => setTimeout(resize, 250));
    Auto starts on High and steps down for good if play runs slowly on this device. ---- */
 const gfx = { choice: 'auto', autoFast: false, level: '', samples: [], skip: 30, checked: false };
 try { gfx.choice = localStorage.getItem('ac-gfx') || 'auto'; gfx.autoFast = localStorage.getItem('ac-gfx-auto') === 'fast'; } catch (_) {}
+const reliefs = [];       // the fielders' cloth relief maps: too far off to be worth drawing on Fast
 function applyGfx() {
   const lvl = gfx.choice === 'auto' ? (gfx.autoFast ? 'fast' : 'high') : gfx.choice;
   const lab = document.getElementById('gfx-auto-label'); if (lab) lab.textContent = gfx.choice === 'auto' ? `Auto · ${lvl === 'high' ? 'High' : 'Fast'}` : 'Auto';
@@ -526,6 +527,7 @@ function applyGfx() {
   renderer.setPixelRatio(high ? Math.min(2, dpr) : Math.min(1.25, dpr));
   renderer.shadowMap.enabled = high;
   key.castShadow = high;
+  reliefs.forEach(r => { r.m.normalMap = high ? r.map : null; });
   scene.traverse(o => { if (o.material) (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => { m.needsUpdate = true; }); });
   resize();
 }
@@ -1221,12 +1223,13 @@ function loadModels() {
   const loader = new THREE.GLTFLoader();
   return Promise.all(['batsman', 'fielder'].map(k => new Promise((res, rej) => {
     loader.parse(b64ToBuffer(A[k]), '', g => {
-      // Blender folds each player into four finishes (matte cloth, satin skin and wood, gloss, metal); the colours
-      // and baked creases are in the vertex colours. Hard, shiny kit reflects more of the floodlit stadium.
+      // each player has two materials, skin and kit, sharing one set of painted maps (tools/player_textures.py):
+      // colour, relief (cloth folds, pad canes, faces) and finish (how shiny or metallic each part is)
       g.scene.traverse(o => {
         if (!o.isMesh) return;
         (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => {
-          m.envMapIntensity = { fin_metal: 1.1, fin_gloss: 1.0, fin_satin: 0.7 }[m.name] || 0.55;
+          m.envMapIntensity = 0.75; g.relief = m.normalMap;
+          for (const t of [m.map, m.normalMap]) if (t) t.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
         });
       });
       models[k] = g; res();
@@ -1235,6 +1238,7 @@ function loadModels() {
 }
 
 const blobTex = shadowTex;
+const SKIN_TONES = [[1, 1, 1], [1.4, 1.36, 1.3], [0.6, 0.57, 0.55], [1.18, 1.16, 1.12], [0.8, 0.77, 0.74]];   // multiplies the painted skin
 /* Under four floodlight towers everyone has four long, soft shadows. The strongest one is a real shadow map for players
    near the pitch (High only); all the others are soft silhouettes laid on the grass, drawn together in one call. */
 const actors = [];
@@ -1287,6 +1291,16 @@ class Actor {
     this.opacity = 1;
     if (opts && opts.fade)                                             // own materials so this one can fade out
       this.model.traverse(o => { if (o.isMesh) o.material = Array.isArray(o.material) ? o.material.map(m => m.clone()) : o.material.clone(); });
+    if (opts && opts.look != null) {                                   // team-mates differ a little in height and skin tone
+      const r = rng(31 + opts.look), tone = SKIN_TONES[opts.look % SKIN_TONES.length];
+      this.model.scale.setScalar(0.97 + r() * 0.06);
+      this.model.traverse(o => { if (o.isMesh && /^skin/.test(o.material.name)) { if (!opts.fade) o.material = o.material.clone(); o.material.color.setRGB(tone[0], tone[1], tone[2]); } });
+    }
+    if (kind === 'fielder') this.model.traverse(o => {
+      if (!o.isMesh || reliefs.some(r => r.m === o.material)) return;
+      reliefs.push({ m: o.material, map: src.relief });
+      o.material.normalMap = gfx.level === 'fast' ? null : src.relief;
+    });
     this.mirror.add(this.model); this.root.add(this.mirror); scene.add(this.root);
     this.casts = !!(opts && opts.shadow); actors.push(this);
     this.blob = opts && opts.shadow ? 0.32 : 0.55;      // a light contact shadow under players who cast a real one
@@ -1512,8 +1526,8 @@ function turnTo(obj, x, z, k) {
 function initActors() {
   strikerA = new Actor('batsman', Math.PI / 2, { shadow: true });
   nonA = new Actor('batsman', 0, { shadow: true });
-  bowlerA = new Actor('fielder', 0, { shadow: true });
-  fielders.forEach(f => { if (!f.hidden) f.actor = new Actor('fielder', Math.PI, { keeper: f === keeper, fade: true, shadow: f === keeper }); });
+  bowlerA = new Actor('fielder', 0, { shadow: true, look: 3 });
+  fielders.forEach((f, i) => { if (!f.hidden) f.actor = new Actor('fielder', Math.PI, { keeper: f === keeper, fade: true, shadow: f === keeper, look: i }); });
   bowlerFielder.actor = bowlerA;
   strikerA.play('stance', { loop: true, fade: 0 });
   nonA.play('backup', { loop: true, fade: 0 });

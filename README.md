@@ -56,7 +56,7 @@ npm run apk      # -> android/app/build/outputs/apk/debug/app-debug.apk
 ## How it works
 
 - **Three.js** renders the ground, players and ball.
-- **Players are modelled and animated in Blender** by a script (`tools/players.py`): a padded, helmeted batsman and a capped fielder, both rigged with a skeleton.
+- **Players are modelled and animated in Blender** by a script (`tools/players.py`): a padded, helmeted batsman and a capped fielder, both rigged with a skeleton. Shirts and trousers are sewn into one piece that bends at the joints, and `tools/player_textures.py` paints the maps in code: cloth folds, seams, pad canes, bat grain, scuffs and faces. Team-mates differ in height and skin tone.
   - Each body is one continuous, skinned mesh, so shoulders, elbows and knees bend smoothly. The batsman's kit has pads with vertical canes, a knee roll and straps round the back, a helmet with a steel grille, ear pieces and a stem guard, padded gloves with finger rolls, a shaped bat (bowed spine, thick edges, stickers, ribbed grip), spiked shoes and a numbered shirt with side panels. Fielders have short sleeves, hands with fingers, striped trousers and caps with hair underneath.
   - Ambient occlusion is baked into the vertex colours, so creases (under the peak, between the pad canes, round the gloves) are darker. Each player's colours are folded into four finishes (matte, satin, gloss and metal), so a player costs a few draw calls instead of twenty.
   - The batsman has 27 clips: stance, backlift, straight/cover/on/square drives, lofted drives, slog, flick, leg glance, back-foot punch and defence, forward defence, cut, late cut, upper cut, pull, hook, sweep, slog sweep, reverse sweep, scoop, leave, duck, running and non-striker idle. In every shot the bat meets the ball on the same frame, so the animation stays in sync with the timing.
@@ -107,13 +107,14 @@ Your settings, daily results, streak and wins in each mode are kept in the brows
 | --- | --- |
 | `src/game.html` | The game source |
 | `tools/players.py` | Builds, rigs and animates the players in Blender and exports `tools/build/*.glb` |
+| `tools/player_textures.py` | Paints the players' colour, relief and finish maps for `players.py` |
 | `tools/build_page.py` | Embeds the models and commentary into `src/game.html` and writes `index.html` |
 | `tools/voice_lines.py` | Every commentary line, and a script that records them with Edge's neural voices |
 | `sounds/voice/<group>/<id>.mp3` | Recorded commentary clips, embedded by `build_page.py` |
 
 ```sh
-pip install bpy==4.2.0            # Blender as a Python module (Python 3.11)
-python3 tools/players.py           # rebuild the players -> tools/build/ (bakes occlusion with Cycles)
+pip install bpy==4.2.0 pillow     # Blender as a Python module (Python 3.11)
+python3 tools/players.py           # rebuild the players -> tools/build/ (bakes with Cycles; add `export fielder` for just one)
 python3 tools/players.py rest      # quick still renders of both players (add --ao to bake)
 python3 tools/players.py bat pull,cut 0.167,0.45   # render preview frames to tools/preview/
 python3 tools/build_page.py        # rebuild index.html

@@ -91,15 +91,15 @@ npm run apk      # -> android/app/build/outputs/apk/debug/app-debug.apk
 
 ## Modes
 
-- **Daily challenge.** A new chase every day at midnight, and everyone in the world faces the same deliveries. The day's date seeds the random number generator, so every ball's line, length, pace, swing and spin, each over's bowler and the captain's plan come out identically on every device. The level is fixed at Pro. Only your first go counts: it's saved with your winning streak, and later goes are practice. **Share result** copies (or on a phone, shares) your score and a ball-by-ball line like `4 1 . 6 W 2 | 4 wd 1 nb4 6 .` (`wd` is a wide, `nb4` a no ball you hit for four). A wide or no ball is bowled again from the same seed, so everyone who got one faces the same extra ball too.
+- **Daily challenge.** A new chase every day at midnight, and everyone in the world faces the same deliveries. The day's date seeds the random number generator, so every ball's line, length, pace, swing and spin, each over's bowler and the captain's plan come out identically on every device. The level is fixed at Pro. Only your first go counts: it's saved after every ball, so a new game or a reload carries on from your last ball (one already on its way when you left counts as a dot). The result is kept with your winning streak, and later goes are practice. **Share result** copies (or on a phone, shares) your score and a ball-by-ball line like `4 1 . 6 W 2 | 4 wd 1 nb4 6 .` (`wd` is a wide, `nb4` a no ball you hit for four). A wide or no ball is bowled again from the same seed, so everyone who got one faces the same extra ball too.
 - **Chase 36** off 2 overs with 3 wickets.
-- **Random chase.** A random target (6 to 24 balls, 1 to 3 wickets, and a bowling attack of pace, spin, mixed or death bowling) with a replay code. Replay the same code, or give it to a friend, and you both face the same balls.
+- **Random chase.** A random target (6 to 24 balls, 1 to 3 wickets, and a bowling attack of pace, spin, mixed or death bowling) with a replay code. Replay the same code, or give it to a friend, and you both face the same balls if you play the same level. Type a code in the menu, or open a link like `?chase=1234&level=pro`; **Challenge a friend** on the scorecard shares one.
 - **Super Over.** Six balls, two wickets, against a death-bowling attack of yorkers, bouncers and slower balls, with the field back. The opposition's score is set first; tie it and you go to another Super Over.
 - **Free nets** with no target.
 - Three bowling levels: Club, Pro, International
 - Right- or left-handed batting
 
-Your daily results, streak and wins in each mode are kept in the browser (`localStorage`).
+Your settings, daily results, streak and wins in each mode are kept in the browser (`localStorage`).
 
 ## Working on it
 

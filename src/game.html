@@ -155,6 +155,11 @@ fieldset:disabled .seg label{opacity:.45;cursor:default}
 .cam-foot b{color:var(--chalk);font-weight:600}
 .cam-foot button{font:600 11px/1 var(--f-ui);letter-spacing:.08em;text-transform:uppercase;color:var(--chalk);background:transparent;border:1px solid var(--line);border-radius:5px;padding:5px 7px;cursor:pointer}
 .cam-settings{display:grid;gap:10px;padding:12px 14px;border:1px solid var(--line);border-radius:8px;background:rgba(255,255,255,.02)}
+.code-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin-top:10px;font-size:14px}
+.code-row input{width:8.5em;box-sizing:border-box;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:rgba(255,255,255,.04);color:var(--chalk);font:600 16px/1.2 var(--f-ui);-webkit-user-select:text;user-select:text}
+.code-row input:focus-visible{outline:2px solid var(--chalk);outline-offset:2px}
+.code-row input[aria-invalid="true"]{border-color:var(--wicket)}
+.code-row span{color:var(--muted)}
 .slider{display:grid;grid-template-columns:130px 1fr 54px;gap:10px;align-items:center;font-size:14px}
 .slider input{width:100%;accent-color:var(--led)}
 .slider output{text-align:right;font-variant-numeric:tabular-nums;color:var(--led);font-weight:600}
@@ -280,7 +285,8 @@ fieldset:disabled .seg label{opacity:.45;cursor:default}
         <input type="radio" name="mode" id="mode-super" value="super"><label for="mode-super">Super Over</label>
         <input type="radio" name="mode" id="mode-nets" value="nets"><label for="mode-nets">Free nets</label>
       </div>
-      <div class="mode-info" id="mode-info" aria-live="polite"></div></fieldset>
+      <div class="mode-info" id="mode-info" aria-live="polite"></div>
+      <div class="code-row" id="code-row" hidden><label for="chase-code">Chase code</label><input type="text" id="chase-code" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="Optional" aria-describedby="code-help"><span id="code-help">From a friend, or leave it empty</span></div></fieldset>
       <fieldset id="level-set"><legend>Bowling level</legend><div class="seg">
         <input type="radio" name="level" id="level-club" value="club" checked><label for="level-club">Club</label>
         <input type="radio" name="level" id="level-pro" value="pro"><label for="level-pro">Pro</label>
@@ -313,7 +319,7 @@ fieldset:disabled .seg label{opacity:.45;cursor:default}
     </div>
     <p class="err" id="cam-err" hidden></p>
     <div class="actions">
-      <button class="btn primary" id="btn-start" type="button">Take guard</button>
+      <button class="btn primary" id="btn-start" type="button" disabled>Loading…</button>
       <button class="btn" id="btn-resume" type="button" hidden>Resume</button>
     </div>
   </div>
@@ -359,6 +365,19 @@ fieldset:disabled .seg label{opacity:.45;cursor:default}
 (() => {
 'use strict';
 const $ = id => document.getElementById(id);
+
+/* the game can't start: say why, and turn the start button into a reload */
+function bootError(msg) {
+  const e = $('cam-err'), b = $('btn-start');
+  e.textContent = msg; e.hidden = false;
+  b.textContent = 'Reload'; b.disabled = false;
+  b.addEventListener('click', ev => { ev.stopImmediatePropagation(); location.reload(); }, true);
+  e.scrollIntoView({ block: 'center' });
+}
+if (!window.THREE || !THREE.GLTFLoader || !THREE.SkeletonUtils) {
+  bootError('Part of the game could not be downloaded. Check your internet connection and reload.');
+  return;
+}
 
 /* ============================================================
    CONSTANTS  (metres, seconds; +x = screen right, -z = toward bowler)
@@ -445,7 +464,13 @@ function rng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let
    RENDERER / SCENE
    ============================================================ */
 const stage = $('stage');
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+let renderer;
+try { renderer = new THREE.WebGLRenderer({ antialias: true }); }
+catch (err) {
+  console.error(err);
+  bootError('This browser could not start 3D graphics (WebGL). Update the browser or turn on hardware acceleration, then reload.');
+  return;
+}
 renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
 // physically based: lighting is worked out in linear light, then tone-mapped like a camera would
 renderer.outputEncoding = THREE.sRGBEncoding;
@@ -2879,13 +2904,18 @@ function setupOver(o) {
 }
 function startInnings(m) {
   readSettings();
-  match = m || makeMatch(state.mode);
+  match = m || makeMatch(state.mode, state.mode === 'random' ? { code: chaseCode() } : null);
+  $('chase-code').value = '';                          // used once: the next random chase is a new one
   if (match.level) state.level = match.level;          // the daily is the same difficulty for everyone
   Object.assign(state, { runs: 0, wkts: 0, balls: 0, fours: 0, sixes: 0, dots: 0, strip: [], log: [], foot: 0, over: 0,
     extras: 0, wides: 0, noBalls: 0, faced: 0, batRuns: 0, rebowl: 0, freeHit: false, saidNeedOne: false });
+  const live = match.kind === 'daily' && !match.practice ? loadLive(match.key) : null;
+  state.resumed = !!live;
+  if (live) restoreLive(live);
   commentary.preload();
-  setupOver(0);
+  setupOver(state.over);
   placeField();
+  if (live) Object.assign(captain, live.captain);
   placeActors();
   layoutMeter(LEVELS[state.level].W);
   $('menu').hidden = true; $('end').hidden = true; $('calib').hidden = true;
@@ -2894,7 +2924,9 @@ function startInnings(m) {
   if (camOn) cam.attach($('cam-view'));
   if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
   updateHUD(); updateChips();
-  nextBall();
+  if (live) saveLive();                                // so leaving again doesn't add a second dot
+  const res = inningsOver();
+  if (res) showEnd(res); else nextBall();
 }
 function nextBall() {
   const overIdx = Math.floor(state.balls / 6);
@@ -2935,11 +2967,13 @@ function nextBall() {
     else if (left === 1 && need > 1 && need <= 6) commentary.say('last_ball', { pri: 1, delay: 0.6 });
   }
   if (state.freeHit) { callout('Free hit', 'Swing freely: you can’t be out', 'c-free'); boards.show('free'); }
+  else if (state.resumed) callout(match.label, 'Carrying on from your last ball', 'c-quiet');
   else if (state.balls === 0 && !state.rebowl && match.kind !== 'chase' && match.kind !== 'nets') callout(match.label + (match.practice ? ' · practice' : ''), matchIntro(), 'c-quiet');
   else if (state.over1Hint && state.balls === 0) callout('Watch the bounce', 'Swing just before the ball reaches you', 'c-quiet');
   else if (change) callout(change.main, change.sub, 'c-quiet');
   else if (newOver && captain.plan === 'short') callout('Short-ball plan', 'Expect bouncers this over', 'c-quiet');
   else clearCallout();
+  state.resumed = false;
   updateHUD(); updateChips();
 }
 function showDeliveryInfo() {
@@ -2994,6 +3028,7 @@ function finishBall(runs, wicket, headline, sub, cls, wide) {
   state.over1Hint = false;
   const endAt = event && event.x != null && event.type !== 'body' ? event : null;
   captainNotes(runs, wicket, endAt ? endAt.x : null, endAt ? endAt.z : null);
+  saveLive();
   callout(headline, sub, cls);
   showDeliveryInfo();
   updateHUD();
@@ -3044,6 +3079,29 @@ function matchIntro() {
 /* ---- records kept on this device ---- */
 function loadRecords() { try { return JSON.parse(localStorage.getItem('ac-records') || '{}') || {}; } catch (_) { return {}; } }
 function saveRecords(r) { try { localStorage.setItem('ac-records', JSON.stringify(r)); } catch (_) {} }
+/* Your first go at the daily is saved after every ball, so a new game or a reload carries on from there instead
+   of starting again. A ball that was already on its way when you left counts as a dot. */
+const LIVE_STATE = ['runs', 'wkts', 'balls', 'fours', 'sixes', 'dots', 'strip', 'log', 'over', 'extras', 'wides', 'noBalls', 'faced', 'batRuns', 'rebowl', 'freeHit', 'saidNeedOne'];
+function loadLive(key) {
+  try {
+    const v = JSON.parse(localStorage.getItem('ac-daily-live') || 'null');
+    return v && v.key === key && v.s && v.captain && !(loadRecords().daily || {})[key] ? v : null;
+  } catch (_) { return null; }
+}
+function saveLive(inFlight) {
+  if (match.kind !== 'daily' || match.practice) return;
+  const res = inningsOver();
+  try {
+    if (res) { recordResult(res); localStorage.removeItem('ac-daily-live'); return; }     // the result stands even if you leave before the scorecard
+    const s = {}; LIVE_STATE.forEach(k => { s[k] = state[k]; });
+    localStorage.setItem('ac-daily-live', JSON.stringify({ key: match.key, inFlight: !!inFlight, s,
+      captain: { heat: captain.heat, recent: captain.recent, lastWicket: captain.lastWicket } }));
+  } catch (_) {}
+}
+function restoreLive(live) {
+  Object.assign(state, live.s);
+  if (live.inFlight) { state.balls++; state.faced++; state.dots++; state.rebowl = 0; state.freeHit = false; state.strip.push(0); state.log.push(0); }
+}
 function dailyStreak(rec) {
   const days = (rec.daily || {}); let streak = 0;
   const d = new Date();
@@ -3064,8 +3122,14 @@ function recordResult(res) {
   saveRecords(rec);
   return rec;
 }
+// the address to share; the Android app runs from https://localhost, so it shares the website
+function gameUrl() { return /^https?:/.test(location.protocol) && !/claude\.ai|claudeusercontent|^localhost\b/.test(location.host) ? location.origin + location.pathname : 'https://dhruwayush.github.io/air-cricket/'; }
+function chaseText(res) {
+  const verdict = res === 'won' ? 'I won' : res === 'tie' ? 'I tied' : 'I fell short';
+  return `Air Cricket · Chase code ${match.code} · ${LEVELS[state.level].name}\n${matchTerms(match)}\n${verdict}: ${state.runs}/${state.wkts} off ${plural(state.balls, 'ball')}. Face the same balls:\n${gameUrl()}?chase=${match.code}&level=${state.level}`;
+}
 function shareText(r) {
-  const url = /^https?:/.test(location.protocol) && !/claude\.ai|claudeusercontent/.test(location.host) ? location.origin + location.pathname : 'https://dhruwayush.github.io/air-cricket/';
+  const url = gameUrl();
   // group by over: six legal balls, with wides and no balls shown where they came
   const overs = []; let cur = [], legal = 0;
   for (const x of r.log.split(' ').filter(Boolean)) {
@@ -3119,6 +3183,8 @@ function showEnd(res) {
     const r = rec.random || { played: 0, won: 0 };
     note.hidden = false; note.textContent = `Chase code ${m.code}. Random chases won on this device: ${r.won} of ${r.played}.`;
     btn('New target', () => startInnings(makeMatch('random')), true);
+    const text = chaseText(res);
+    btn('Challenge a friend', b => shareResult(b, text));
     btn(`Replay ${m.code}`, () => startInnings(makeMatch('random', { code: m.code })));
   } else btn('Bat again', () => startInnings(makeMatch(m.kind)), true);
   btn('Change settings', () => { phase = 'over'; openMenu(false); });
@@ -3127,20 +3193,32 @@ function showEnd(res) {
 }
 /* the mode picker explains the selected mode, including today's daily and how you did */
 let levelBeforeDaily = null;
+/* a random chase's code: typed in, or from a link like ?chase=1234&level=pro */
+function validCode(v) { v = String(v == null ? '' : v).trim(); return /^[1-9]\d{3,5}$/.test(v) ? +v : null; }
+function chaseCode() { return validCode($('chase-code').value); }
+function syncCode() {
+  const box = $('chase-code'), code = chaseCode(), typed = box.value.trim();
+  const bad = !!typed && code == null && (typed.length >= 4 || /\D/.test(typed));
+  box.setAttribute('aria-invalid', String(bad));
+  $('code-help').textContent = code != null ? matchTerms(makeMatch('random', { code })) : bad ? 'Codes are 4 to 6 digits' : 'From a friend, or leave it empty';
+}
+$('chase-code').addEventListener('input', syncCode);
+$('chase-code').addEventListener('keydown', e => { if (e.key === 'Enter') $('btn-start').click(); });
 function syncModeInfo() {
   const kind = document.querySelector('input[name="mode"]:checked').value, info = $('mode-info');
   $('level-set').disabled = kind === 'daily';
+  $('code-row').hidden = kind !== 'random'; syncCode();
   // show the daily's fixed level in the picker, and put your own choice back afterwards
   if (kind === 'daily' && levelBeforeDaily == null) { levelBeforeDaily = document.querySelector('input[name="level"]:checked').value; $('level-pro').checked = true; }
   else if (kind !== 'daily' && levelBeforeDaily != null) { $('level-' + levelBeforeDaily).checked = true; levelBeforeDaily = null; }
   if (kind === 'daily') {
-    const d = makeMatch('daily'), rec = loadRecords(), today = (rec.daily || {})[d.key], streak = dailyStreak(rec);
+    const d = makeMatch('daily'), rec = loadRecords(), today = (rec.daily || {})[d.key], streak = dailyStreak(rec), live = loadLive(d.key);
     info.innerHTML = `<span class="tag">Daily #${d.num}</span> Everyone faces the same balls today. <b>${matchTerms(d)}</b>. Level is fixed at Pro. `
-      + (today ? `Your result: <b>${today.runs}/${today.wkts}${today.won ? ', won' : today.tie ? ', tied' : ', short'}</b>; play again for practice.` : 'Your first go counts.')
+      + (today ? `Your result: <b>${today.runs}/${today.wkts}${today.won ? ', won' : today.tie ? ', tied' : ', short'}</b>; play again for practice.` : live ? `You’re <b>${live.s.runs}/${live.s.wkts}</b> after ${plural(live.s.balls + (live.inFlight ? 1 : 0), 'ball')}, and it carries on from there.` : 'Your first go counts.')
       + (streak ? ` Winning streak: <b>${plural(streak, 'day')}</b>.` : '');
   } else info.innerHTML = {
     chase: '<b>36 to win off 2 overs</b> with 3 wickets. An over of pace, then an over of spin.',
-    random: 'A <b>new target every time</b>, from a one-over dash to a four-over chase, against pace, spin or both. Each one has a code you can replay.',
+    random: 'A <b>new target every time</b>, from a one-over dash to a four-over chase, against pace, spin or both. Each one has a code: replay it, or send it to a friend to face the same balls.',
     super: '<b>One over, two wickets</b> against a death bowler: yorkers, bouncers and slower balls. Tie it and you go again.',
     nets: '<b>No target.</b> Face pace and spin and try your shots.',
   }[kind];
@@ -3400,6 +3478,7 @@ function tick(ms) {
     if (!actorsReady) ballPos.set(rel.x, rel.y, rel.z);
     if (runupT >= RUNUP) {
       phase = 'delivery'; relWall = now - (runupT - RUNUP); trail.visible = true; sound.hush();
+      saveLive(true);
       if (del.noBall) callNoBall();
       if (state.level === 'club') { bounceMark.position.set(del.bouncePos.x, 0.012, del.bouncePos.z); bounceMark.visible = true; bounceMark.material.opacity = 0.35; }
     }
@@ -3579,6 +3658,26 @@ function tick(ms) {
 if (/[?&]debug\b/.test(location.search)) window.__ac = { get phase() { return phase; }, get del() { return del; }, set del(v) { del = v; }, get swing() { return swing; }, get event() { return event; },
   gnow, get relWall() { return relWall; }, requestShot, state, captain, crowdFx, sound, showEnd, startInnings, makeMatch, makeDelivery, shareText, loadRecords, commentary, get match() { return match; } };
 
+/* mode, level, batting hand and controls are remembered on this device; a chase link sets its own mode and level for this visit */
+{
+  const RADIOS = ['mode', 'level', 'hand', 'ctrl'], SLIDERS = ['sens', 'lag'];
+  const pick = (name, v) => { const r = [...document.querySelectorAll(`input[name="${name}"]`)].find(r => r.value === String(v)); if (r) r.checked = true; };
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem('ac-settings') || '{}') || {}; } catch (_) {}
+  const keep = (k, v) => { saved[k] = v; try { localStorage.setItem('ac-settings', JSON.stringify(saved)); } catch (_) {} };
+  RADIOS.forEach(name => {
+    if (saved[name] != null) pick(name, saved[name]);
+    document.querySelectorAll(`input[name="${name}"]`).forEach(r => r.addEventListener('change', () => keep(name, r.value)));
+  });
+  SLIDERS.forEach(id => {
+    const el = $(id);
+    if (saved[id] != null) { el.value = saved[id]; el.dispatchEvent(new Event('input')); }
+    el.addEventListener('input', () => keep(id, +el.value));
+  });
+  const q = new URLSearchParams(location.search), code = validCode(q.get('chase'));
+  if (code != null) { pick('mode', 'random'); pick('level', q.get('level')); $('chase-code').value = code; }
+}
+
 /* boot: idle scene behind the menu while the players load */
 state.hand = 1;
 placeField();
@@ -3598,15 +3697,14 @@ document.querySelectorAll('input[name="voice"]').forEach(r => r.addEventListener
 }));
 resize();
 requestAnimationFrame(tick);
-$('btn-start').disabled = true; const startLabel = $('btn-start').textContent; $('btn-start').textContent = 'Loading players…';
+$('btn-start').disabled = true; $('btn-start').textContent = 'Loading players…';
 loadModels().then(() => {
   initActors();
   $('btn-start').disabled = false; syncCamSettings();
   setTimeout(() => $('btn-start').focus(), 60);
 }).catch(err => {
   console.error(err);
-  $('btn-start').textContent = startLabel;
-  const e = $('cam-err'); e.textContent = 'The player models could not load. Check your internet connection and reload the page.'; e.hidden = false;
+  bootError('The player models could not load. Check your internet connection and reload.');
 });
 })();
 </script>

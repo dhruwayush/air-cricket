@@ -325,18 +325,18 @@ fieldset:disabled .seg label{opacity:.45;cursor:default}
   <div class="sheet" role="dialog" aria-labelledby="menu-title">
     <p class="eyebrow">Night nets · keyboard build</p>
     <h1 id="menu-title">Air Cricket</h1>
-    <p class="lede">Face pace and spin under the lights. Aim with the arrows; the length decides front foot or back, and timing decides how sweetly you middle it. Watch the field map and find the gaps.</p>
+    <p class="lede">Face pace and spin under the lights. Aim with the arrows; the length decides front foot or back, and timing decides how sweetly you middle it. Watch the field map and find the gaps: the captain moves a fielder wherever you keep scoring.</p>
     <div class="keys">
       <div class="krow"><span class="kk"><kbd>↑</kbd></span><span>Straight: drive, or punch off the back foot</span></div>
       <div class="krow"><span class="kk"><kbd>↑</kbd><kbd>←</kbd><kbd>→</kbd></span><span>Press together to drive through cover or mid-on</span></div>
       <div class="krow"><span class="kk"><kbd>←</kbd><kbd>→</kbd></span><span>Square: cut, pull, square drive or flick</span></div>
       <div class="krow"><span class="kk"><kbd>↓</kbd><kbd>←</kbd><kbd>→</kbd></span><span>Press together to play fine: glance or late cut</span></div>
       <div class="krow"><span class="kk"><kbd>↓</kbd></span><span>Block</span></div>
-      <div class="krow"><span class="kk"><kbd>Shift</kbd></span><span>Hold to hit it in the air: lofts, hooks, upper cuts</span></div>
+      <div class="krow"><span class="kk"><kbd>Shift</kbd></span><span>Hold to hit it in the air: best to a full ball, timed well</span></div>
       <div class="krow"><span class="kk"><kbd>Q</kbd><kbd>E</kbd><kbd>R</kbd></span><span>Sweep, reverse sweep, scoop</span></div>
       <div class="krow"><span class="kk"><kbd>A</kbd><kbd>D</kbd></span><span>Step across before the ball arrives · <kbd>M</kbd> field map</span></div>
     </div>
-    <p class="touch-help">Tap a direction just before the ball reaches you: up to drive straight, the diagonals to drive or play fine, the sides to play square, the middle to block. <b>Loft</b> hits it in the air; <b>Sweep</b>, <b>Rev</b> and <b>Scoop</b> change the stroke; <b>Step</b> moves you across.</p>
+    <p class="touch-help">Tap a direction just before the ball reaches you: up to drive straight, the diagonals to drive or play fine, the sides to play square, the middle to block. <b>Loft</b> hits it in the air: save it for full balls you can time well, because yorkers and short ones go wrong; <b>Sweep</b>, <b>Rev</b> and <b>Scoop</b> change the stroke; <b>Step</b> moves you across. Perfect timing finds the gaps, and the captain fills the ones you use too often.</p>
     <div class="settings">
       <fieldset class="seg-wrap"><legend>Mode</legend><div class="seg">
         <input type="radio" name="mode" id="mode-daily" value="daily"><label for="mode-daily">Daily challenge</label>
@@ -451,10 +451,26 @@ const CONTACT_DELAY = 0.08;   // key press -> bat meets ball
 const RUNUP = 1.45;
 const FOOT_STEP = 0.3;
 const LEVELS = {
-  club: { name: 'Club',          pace: [104, 118], spin: [72, 82], W: 0.036 },
-  pro:  { name: 'Pro',           pace: [122, 136], spin: [80, 90], W: 0.029 },
-  intl: { name: 'International', pace: [138, 152], spin: [86, 96], W: 0.023 },
+  club: { name: 'Club',          pace: [104, 118], spin: [72, 82], W: 0.044, field: 0.88, hands: 0.86 },
+  pro:  { name: 'Pro',           pace: [122, 136], spin: [80, 90], W: 0.029, field: 1,    hands: 1 },
+  intl: { name: 'International', pace: [138, 152], spin: [86, 96], W: 0.022, field: 1.1,  hands: 1.03 },
 };
+/* ---- risk and reward ----
+   W is the half-width of perfect timing (s); field and hands scale the fielders' running and catching.
+   A ball hit in the air has to be the right one and has to be middled. A yorker can't be got under, a hard length comes
+   off high on the bat and goes up, and anything short of perfect timing loses the distance. Middled along the ground, it races away. */
+const BAL = {
+  airLoss: 0.65, airOver: 1.25, groundLoss: 0.4, groundOver: 3, middled: 1.26, place: 9,   // bat speed: share lost, over how many W past perfect; gain when middled along the ground; degrees a middled shot can be steered into a gap
+  yorker: [1.45, 2.1], hard: [4.6, 6.2], hardSpin: [4.6, 5.8],                // lengths (m) over which a ball stops being there to hit
+  dugQ: 0.5, dugEl: 24, skyQ: 0.6, skyEl: 14, squeeze: 1, topEdge: 1,                  // what it costs: contact quality and launch angle; slogs across the line pay `squeeze` of the hard-length cost, and find the edge more as the timing goes
+};
+/* 0 = there to be hit in the air; toward -1 = too full to get under; toward 1 = too short to swing through */
+function airLength(d, S) {
+  if (!S.slot) return 0;
+  const [y0, y1] = BAL.yorker, [h0, h1] = d.type === 'pace' ? BAL.hard : BAL.hardSpin;
+  if (d.len < y1) return -clamp((y1 - d.len) / (y1 - y0), 0, 1);
+  return clamp((d.len - h0) / (h1 - h0), 0, 1) * (S.bat === 'h' ? BAL.squeeze : 1);
+}
 /* ---- line and extras ----
    The line is where the ball passes your popping crease, measured toward the off side from middle stump.
    Bowlers mix balls at the stumps with the corridor just outside off, balls wide of off you can leave,
@@ -1434,8 +1450,8 @@ const POSITIONS = {
   'Point': [96, 24], 'Backward point': [114, 21], 'Cover point': [78, 25], 'Cover': [60, 27], 'Extra cover': [44, 27], 'Mid-off': [20, 26],
   'Mid-on': [-20, 26], 'Midwicket': [-58, 26], 'Square leg': [-96, 24], 'Backward square leg': [-118, 21],
   'Short fine leg': [-150, 18], 'Short third man': [148, 18],
-  'Third man': [140, 'deep'], 'Deep backward point': [114, 'deep'], 'Deep point': [95, 'deep'], 'Deep cover': [62, 'deep'], 'Long-off': [14, 'deep'],
-  'Long-on': [-14, 'deep'], 'Deep midwicket': [-58, 'deep'], 'Deep square leg': [-96, 'deep'], 'Deep backward square': [-120, 'deep'], 'Fine leg': [-152, 'deep'],
+  'Third man': [140, 'deep'], 'Deep backward point': [114, 'deep'], 'Deep point': [95, 'deep'], 'Deep cover': [62, 'deep'], 'Deep extra cover': [40, 'deep'], 'Long-off': [14, 'deep'],
+  'Long-on': [-14, 'deep'], 'Cow corner': [-36, 'deep'], 'Deep midwicket': [-58, 'deep'], 'Deep square leg': [-96, 'deep'], 'Deep backward square': [-120, 'deep'], 'Fine leg': [-152, 'deep'],
 };
 const DEEP_NAMES = Object.keys(POSITIONS).filter(n => POSITIONS[n][1] === 'deep');
 const FIELD_PRESETS = {
@@ -1476,10 +1492,10 @@ function addFielder(name, opts) {
 for (let i = 0; i < 9; i++) addFielder('Fielder');
 const FIELD9 = fielders.slice(0, 9);
 const keeper = addFielder('Keeper', { role: 'keeper', cls: 'keeper', speed: 3.2, react: 0.05, catchReach: 1.1, groundReach: 0.9, catchH: 2.1 });
-const bowlerFielder = addFielder('Bowler', { hidden: true, speed: 5.5, react: 0.25, catchReach: 1.2, groundReach: 1.0, catchH: 2.4 });
+const bowlerFielder = addFielder('Bowler', { hidden: true, speed: 4.2, react: 0.36, catchReach: 1.2, groundReach: 0.8, catchH: 2.4 });      // still in the follow-through
 
 /* ---- the captain ---- */
-const captain = { preset: null, names: null, plan: 'normal', heat: new Array(8).fill(0), lastWicket: -99, recent: [], label: '', note: '' };
+const captain = { preset: null, names: null, plan: 'normal', heat: new Array(8).fill(0), aim: new Array(8).fill(null), lastWicket: -99, recent: [], label: '', note: '' };
 function sectorOf(x, z) { const a = Math.atan2(x * state.hand, -(z - BAT_Z)) / DEG; return clamp(Math.floor((a + 180) / 45), 0, 7); }
 function sectorAngle(i) { return i * 45 - 180 + 22.5; }
 function situation() {
@@ -1516,8 +1532,8 @@ function planField() {
   const deepCount = () => names.filter(n => POSITIONS[n][1] === 'deep').length;
   const hot = captain.heat.map((h, i) => [h, i]).filter(([h]) => h >= 5).sort((a, b) => b[0] - a[0]);
   for (const [, sct] of hot) {                                   // plug the gaps you keep hitting
-    const ang = sectorAngle(sct);
-    if (names.some(n => POSITIONS[n][1] === 'deep' && Math.abs(angDiff(POSITIONS[n][0], ang)) < 32)) continue;
+    const known = captain.aim[sct] != null, ang = known ? captain.aim[sct] : sectorAngle(sct);
+    if (names.some(n => POSITIONS[n][1] === 'deep' && Math.abs(angDiff(POSITIONS[n][0], ang)) < (known ? 13 : 32))) continue;
     const target = DEEP_NAMES.filter(n => !names.includes(n))
       .sort((a, b) => Math.abs(angDiff(POSITIONS[a][0], ang)) - Math.abs(angDiff(POSITIONS[b][0], ang)))[0];
     if (!target || Math.abs(angDiff(POSITIONS[target][0], ang)) > 40) continue;
@@ -1541,14 +1557,14 @@ function applyField(names, instant) {
   for (const { f, sp } of pairs) {
     if (usedF.has(f) || usedS.has(sp)) continue;
     usedF.add(f); usedS.add(sp);
-    f.spot = sp.n; f.name = sp.n; f.cls = posClass(sp.n); Object.assign(f, CLASS_STATS[f.cls]); f.home.copy(sp.p);
+    f.spot = sp.n; f.name = sp.n; f.cls = posClass(sp.n); Object.assign(f, CLASS_STATS[f.cls]); f.speed *= LEVELS[state.level].field; f.home.copy(sp.p);
     if (instant) f.pos.copy(sp.p);
   }
   keeper.home.set(0, 0, KEEP_Z); bowlerFielder.home.set(1.3, 0, -16.9);
   if (instant) { keeper.pos.copy(keeper.home); bowlerFielder.pos.copy(bowlerFielder.home); }
 }
 function placeField() {          // start of an innings: set the field straight away
-  captain.preset = null; captain.names = null; captain.heat.fill(0); captain.recent = []; captain.lastWicket = -99;
+  captain.preset = null; captain.names = null; captain.heat.fill(0); captain.aim.fill(null); captain.recent = []; captain.lastWicket = -99;
   const plan = planField();
   applyField(plan.names, true);
   captain.preset = plan.presetKey; captain.names = plan.names;
@@ -1571,7 +1587,11 @@ function reviewField() {
 /* after each ball: remember where the runs went */
 function captainNotes(runs, wicket, endX, endZ) {
   captain.heat = captain.heat.map(h => h * 0.9);
-  if (runs > 0 && endX != null) captain.heat[sectorOf(endX, endZ)] += runs >= 4 ? runs + 1 : runs;
+  if (runs > 0 && endX != null) {
+    const i = sectorOf(endX, endZ), a = Math.atan2(endX * state.hand, -(endZ - BAT_Z)) / DEG;
+    captain.heat[i] += runs >= 4 ? runs + 1 : runs;
+    captain.aim[i] = captain.aim[i] == null ? a : lerp(captain.aim[i], a, 0.6);      // exactly where the runs are going
+  }
   captain.recent.push(runs); if (captain.recent.length > 6) captain.recent.shift();
   if (wicket) captain.lastWicket = state.balls;
 }
@@ -1980,32 +2000,33 @@ function makeDelivery(R) {
    el: launch angle of the bat face (deg); speed: bat speed at the sweet spot (m/s, negative = soft hands)
    bat: 'v' vertical bat (drives, glances) or 'h' horizontal (cuts, pulls, sweeps)
    off / leg: how far from the bat line the batsman can reach the ball on each side (m)
-   lo / hi: ball heights at contact this shot is built for (m) */
+   lo / hi: ball heights at contact this shot is built for (m)
+   slot: needs a ball of the right length to go in the air (see airLength) */
 const SHOTS = {
-  straight:   { name: 'Straight drive',          clip: 'straight',   bat: 'v', az: 0,    el: -2,  speed: 21,   off: .42, leg: .38, lo: .05, hi: .95 },
-  loft:       { name: 'Lofted straight drive',   clip: 'loft',       bat: 'v', az: 0,    el: 31, speed: 23,   off: .40, leg: .36, lo: .10, hi: 1.0, aerial: true },
-  cover:      { name: 'Cover drive',             clip: 'off',        bat: 'v', az: 40,   el: -2,  speed: 21,   off: .62, leg: .25, lo: .05, hi: .95 },
-  loft_off:   { name: 'Lofted cover drive',      clip: 'loft_off',   bat: 'v', az: 42,   el: 29, speed: 22,   off: .62, leg: .25, lo: .10, hi: 1.0, aerial: true },
+  straight:   { name: 'Straight drive',          clip: 'straight',   bat: 'v', az: 0,    el: -2,  speed: 24,   off: .42, leg: .38, lo: .05, hi: .95 },
+  loft:       { name: 'Lofted straight drive',   clip: 'loft',       bat: 'v', az: 0,    el: 31, speed: 23,   off: .40, leg: .36, lo: .10, hi: 1.0, aerial: true, slot: true },
+  cover:      { name: 'Cover drive',             clip: 'off',        bat: 'v', az: 40,   el: -2,  speed: 20,   off: .62, leg: .25, lo: .05, hi: .95 },
+  loft_off:   { name: 'Lofted cover drive',      clip: 'loft_off',   bat: 'v', az: 42,   el: 29, speed: 22,   off: .62, leg: .25, lo: .10, hi: 1.0, aerial: true, slot: true },
   sq_drive:   { name: 'Square drive',            clip: 'sq_drive',   bat: 'v', az: 78,   el: -2,  speed: 20,   off: .72, leg: .18, lo: .10, hi: 1.0 },
   late_cut:   { name: 'Late cut',                clip: 'late_cut',   bat: 'h', az: 138,  el: -5, speed: 12,   off: .80, leg: .05, lo: .35, hi: 1.35 },
-  punch:      { name: 'Back-foot punch',         clip: 'punch',      bat: 'v', az: 8,    el: -2,  speed: 18,   off: .50, leg: .30, lo: .65, hi: 1.45 },
+  punch:      { name: 'Back-foot punch',         clip: 'punch',      bat: 'v', az: 8,    el: -2,  speed: 21,   off: .50, leg: .30, lo: .65, hi: 1.45 },
   punch_off:  { name: 'Back-foot drive',         clip: 'punch',      bat: 'v', az: 45,   el: -2,  speed: 18,   off: .62, leg: .25, lo: .65, hi: 1.45 },
   cut:        { name: 'Square cut',              clip: 'cut',        bat: 'h', az: 92,   el: -4,  speed: 21,   off: .85, leg: .05, lo: .70, hi: 1.50 },
-  upper_cut:  { name: 'Upper cut',               clip: 'upper_cut',  bat: 'h', az: 140,  el: 25, speed: 19,   off: .85, leg: .05, lo: 1.0, hi: 1.95, aerial: true },
+  upper_cut:  { name: 'Upper cut',               clip: 'upper_cut',  bat: 'h', az: 140,  el: 25, speed: 5,   off: .85, leg: .05, lo: 1.0, hi: 1.95, aerial: true },
   on_drive:   { name: 'On drive',                clip: 'on_drive',   bat: 'v', az: -28,  el: -2,  speed: 20,   off: .28, leg: .58, lo: .05, hi: .95 },
-  slog:       { name: 'Slog over midwicket',     clip: 'slog',       bat: 'h', az: -50,  el: 31, speed: 24,   off: .35, leg: .70, lo: .20, hi: 1.30, aerial: true },
+  slog:       { name: 'Slog over midwicket',     clip: 'slog',       bat: 'h', az: -50,  el: 31, speed: 24,   off: .35, leg: .70, lo: .20, hi: 1.30, aerial: true, slot: true },
   flick:      { name: 'Flick',                   clip: 'leg',        bat: 'v', az: -68,  el: 0,  speed: 19,   off: .22, leg: .62, lo: .05, hi: 1.05 },
-  pull_front: { name: 'Pull',                    clip: 'pull',       bat: 'h', az: -50,  el: -3,  speed: 22,   off: .40, leg: .70, lo: .75, hi: 1.60 },
-  pull:       { name: 'Pull',                    clip: 'pull',       bat: 'h', az: -82,  el: -3,  speed: 22,   off: .40, leg: .70, lo: .75, hi: 1.60 },
-  hook:       { name: 'Hook',                    clip: 'hook',       bat: 'h', az: -100, el: 22, speed: 22,   off: .40, leg: .65, lo: 1.15, hi: 2.05, aerial: true },
-  hook_fine:  { name: 'Hook',                    clip: 'hook',       bat: 'h', az: -138, el: 20, speed: 20,   off: .40, leg: .65, lo: 1.15, hi: 2.05, aerial: true },
+  pull_front: { name: 'Pull',                    clip: 'pull',       bat: 'h', az: -50,  el: -1,  speed: 24,   off: .40, leg: .70, lo: .75, hi: 1.60 },
+  pull:       { name: 'Pull',                    clip: 'pull',       bat: 'h', az: -82,  el: -1,  speed: 24,   off: .40, leg: .70, lo: .75, hi: 1.60 },
+  hook:       { name: 'Hook',                    clip: 'hook',       bat: 'h', az: -100, el: 22, speed: 17,   off: .40, leg: .65, lo: 1.15, hi: 2.05, aerial: true },
+  hook_fine:  { name: 'Hook',                    clip: 'hook',       bat: 'h', az: -138, el: 20, speed: 15,   off: .40, leg: .65, lo: 1.15, hi: 2.05, aerial: true },
   glance:     { name: 'Leg glance',              clip: 'glance',     bat: 'v', az: -150, el: -2,  speed: 8,   off: .12, leg: .60, lo: .10, hi: 1.20 },
   glance_back:{ name: 'Glance off the hips',     clip: 'glance',     bat: 'v', az: -145, el: -1,  speed: 8,   off: .12, leg: .60, lo: .60, hi: 1.50 },
   block:      { name: 'Forward defence',         clip: 'block',      bat: 'v', az: 0,    el: -12, speed: -2.5, off: .46, leg: .42, lo: 0,   hi: 1.20, defend: true },
   back_def:   { name: 'Back-foot defence',       clip: 'back_def',   bat: 'v', az: 0,    el: -10, speed: -2.5, off: .46, leg: .42, lo: .50, hi: 1.70, defend: true },
   sweep:      { name: 'Sweep',                   clip: 'sweep',      bat: 'h', az: -88,  el: 0,  speed: 18,   off: .55, leg: .70, lo: 0,   hi: .85 },
   paddle:     { name: 'Paddle sweep',            clip: 'sweep',      bat: 'h', az: -155, el: 6,  speed: 7,    off: .40, leg: .70, lo: 0,   hi: .90 },
-  slog_sweep: { name: 'Slog sweep',              clip: 'slog_sweep', bat: 'h', az: -60,  el: 29, speed: 23,   off: .50, leg: .72, lo: 0,   hi: 1.0, aerial: true },
+  slog_sweep: { name: 'Slog sweep',              clip: 'slog_sweep', bat: 'h', az: -60,  el: 29, speed: 23,   off: .50, leg: .72, lo: 0,   hi: 1.0, aerial: true, slot: true },
   rev_sweep:  { name: 'Reverse sweep',           clip: 'rev_sweep',  bat: 'h', az: 105,  el: 0,  speed: 16,   off: .72, leg: .45, lo: 0,   hi: .85 },
   scoop:      { name: 'Scoop over the keeper',   clip: 'scoop',      bat: 'v', az: 180,  el: 50, speed: 6,    off: .30, leg: .30, lo: .25, hi: 1.15, aerial: true },
 };
@@ -2074,6 +2095,23 @@ function rotateAbout(v, axis, ang) { return v.clone().applyAxisAngle(axis.clone(
 function horizAxis(n) { const h = new THREE.Vector3().crossVectors(n, new THREE.Vector3(0, 1, 0)); return h.lengthSq() > 1e-6 ? h.normalize() : new THREE.Vector3(1, 0, 0); }
 function tiltPath(n, tilt) { return n.clone().applyAxisAngle(horizAxis(n), tilt); }
 
+/* a middled shot is placed: turn it a few degrees toward the biggest gap near where it was going.
+   Along the ground it has to beat the ring (and the bowler); in the air, the men on the rope. */
+function findGap(az, air) {
+  let best = az, bestRoom = -1e9;
+  for (let d = -BAL.place; d <= BAL.place; d += 2) {
+    let room = 40;
+    for (const f of fielders) {
+      if (f === keeper) continue;
+      const dx = f.home.x * state.hand, dz = -(f.home.z - BAT_Z), dist = Math.hypot(dx, dz);
+      if (air ? dist < 40 : dist > 40) continue;
+      room = Math.min(room, dist * Math.sin(Math.min(90, Math.abs(angDiff(az + d, Math.atan2(dx, dz) / DEG))) * DEG));
+    }
+    room -= Math.abs(d) * 0.05;
+    if (room > bestRoom) { bestRoom = room; best = az + d; }
+  }
+  return best;
+}
 function resolveSwing() {
   const lv = LEVELS[state.level], W = lv.W, hand = state.hand;
   const err = swing.tc - del.tHit; swing.err = err; swing.resolved = true;
@@ -2094,17 +2132,23 @@ function resolveSwing() {
   const heightMiss = hp.y - clamp(hp.y, S.lo, S.hi);
   let w, s;
   if (S.bat === 'v') { w = lateral + gauss() * 0.12; s = heightMiss / 0.22 + gauss() * 0.15 + (aerr / W) * 0.1 * Math.sign(heightMiss || 1); }
-  else { w = heightMiss / 0.12 + gauss() * 0.2; s = Math.abs(lateral) * 0.9 + (err / W) * 0.22 + gauss() * 0.12; }
+  else { w = heightMiss / 0.12 + gauss() * (0.2 + (S.aerial ? BAL.topEdge * Math.max(0, aerr / W - 0.5) : 0)); s = Math.abs(lateral) * 0.9 + (err / W) * 0.22 + gauss() * 0.12; }
   if (Math.abs(w) > 1) { swing.outcome = hp.y > S.hi ? 'over' : 'beaten'; return; }
   const edge = Math.abs(w) > 0.72;
   let q = clamp(1 - 0.85 * Math.abs(s), 0.15, 1) * (1 - 0.3 * Math.min(Math.abs(w), 0.72));
 
   // timing turns the face and changes the bat speed
   const tier = aerr <= W ? 0 : aerr <= 2 * W ? 1 : aerr <= 3 * W ? 2 : 3;
-  const speedK = 1 - 0.45 * clamp((aerr - W) / (3 * W), 0, 1);
-  const az = S.az + clamp((err / W) * 9, -40, 40) + gauss() * 4;               // early closes the face (to leg), late opens it
+  const air = !!(S.aerial || swing.loft) && !S.defend, len = air ? airLength(del, S) : 0;
+  const speedK = air ? 1 - BAL.airLoss * clamp((aerr - W) / (BAL.airOver * W), 0, 1)
+    : (tier === 0 && !S.defend ? BAL.middled : 1) - BAL.groundLoss * clamp((aerr - W) / (BAL.groundOver * W), 0, 1);
+  if (len < 0) q *= 1 + len * BAL.dugQ; else if (len > 0) q *= 1 - len * BAL.skyQ;
+  swing.length = len;
+  let az = S.az + clamp((err / W) * 9, -40, 40) + gauss() * 4;               // early closes the face (to leg), late opens it
+  if (tier === 0 && !S.defend && Math.abs(len) < 0.3) az = findGap(az, air);   // middled: he picks his spot
   let el = S.el + (swing.loft && !S.aerial && !S.defend ? 18 : 0);
   if (S.bat === 'v' && !S.defend) el += clamp((err / W) * 2.5, -8, 8);        // late: bat already rising
+  el += len < 0 ? len * BAL.dugEl : len * BAL.skyEl;
   const dir = dirVec(az, el);
 
   // incoming ball
@@ -2144,6 +2188,8 @@ function resolveSwing() {
   hitPath = simulateHit({ x: lp.x, y: lp.y, z: lp.z }, { x: hit.vout.x, y: hit.vout.y, z: hit.vout.z }, hit.spin);
   const on = playedOn(hitPath);
   event = on || findEvent(hitPath, kind === 'defend' ? 'defend' : kind);
+  // say why it didn't come off
+  if (!edge && Math.abs(len) >= 0.4 && event.type !== 'six' && event.type !== 'four') swing.name = `${S.name} · ${len < 0 ? 'too full to get under' : 'too short to lift'}`;
   eventApplied = false;
   phase = 'hit'; hitWall = gnow();
   const power = clamp(swing.exit / 42, 0.2, 1.2);
@@ -2255,7 +2301,7 @@ function findEvent(path, kind) {
     // how hard is the chance? little time and a fast ball is a reflex catch; a skier gives time to settle
     const sharp = clamp((best.hs - 18) / 16, 0, 1) * clamp((1.1 - best.t) / 0.6, 0, 1);
     const base = best.f.cls === 'close' || best.f.role === 'keeper' ? 0.93 : best.f === bowlerFielder ? 0.85 : 0.95;
-    const held = base * (1 - (best.f === bowlerFielder ? 0.7 : best.f.cls === 'close' ? 0.5 : 0.6) * sharp) * (best.slack < 0.1 ? 0.8 : 1);
+    const held = Math.min(0.98, base * LEVELS[state.level].hands) * (1 - (best.f === bowlerFielder ? 0.7 : best.f.cls === 'close' ? 0.5 : 0.6) * sharp) * (best.slack < 0.1 ? 0.8 : 1);
     if (window.__forceDrop || Math.random() > held) best.type = 'drop';
   }
   if (best.type === 'field' || best.type === 'drop') {
@@ -3253,7 +3299,7 @@ function saveLive(inFlight) {
     if (res) { recordResult(res); localStorage.removeItem('ac-daily-live'); return; }     // the result stands even if you leave before the scorecard
     const s = {}; LIVE_STATE.forEach(k => { s[k] = state[k]; });
     localStorage.setItem('ac-daily-live', JSON.stringify({ key: match.key, inFlight: !!inFlight, s,
-      captain: { heat: captain.heat, recent: captain.recent, lastWicket: captain.lastWicket } }));
+      captain: { heat: captain.heat, aim: captain.aim, recent: captain.recent, lastWicket: captain.lastWicket } }));
   } catch (_) {}
 }
 function restoreLive(live) {

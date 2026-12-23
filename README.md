@@ -96,7 +96,8 @@ npm run apk      # -> android/app/build/outputs/apk/debug/app-debug.apk
 - **Random chase.** A random target (6 to 24 balls, 1 to 3 wickets, and a bowling attack of pace, spin, mixed or death bowling) with a replay code. Replay the same code, or give it to a friend, and you both face the same balls if you play the same level. Type a code in the menu, or open a link like `?chase=1234&level=pro`; **Challenge a friend** on the scorecard shares one.
 - **Super Over.** Six balls, two wickets, against a death-bowling attack of yorkers, bouncers and slower balls, with the field back. The opposition's score is set first; tie it and you go to another Super Over.
 - **Free nets** with no target.
-- Three bowling levels: Club, Pro, International
+- Three bowling levels: Club, Pro, International. Going up a level means faster bowling, a smaller window for perfect timing, and fielders who run faster and drop less.
+- **Hitting in the air is a choice, not a cheat.** A lofted shot needs the right ball and good timing: a yorker can't be got under, a short ball comes off high on the bat, and a mistimed one loses its distance and gets caught. Along the ground, perfect timing steers the ball into the nearest gap. Keep scoring in one place and the captain puts someone there. The numbers are in `BAL`, `LEVELS` and `SHOTS` in `src/game.html`.
 - Right- or left-handed batting
 
 Your settings, daily results, streak and wins in each mode are kept in the browser (`localStorage`).

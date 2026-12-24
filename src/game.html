@@ -249,6 +249,8 @@ fieldset:disabled .seg label{opacity:.45;cursor:default}
 @media (pointer:coarse) and (orientation:landscape) and (max-height:350px){ .fm-name{display:none} }
 @media (pointer:coarse) and (orientation:landscape) and (max-width:620px){ .vm-label{left:50%;transform:translate(-50%,-125%)} }     /* rides above the needle, clear of the pitch */
 @media (prefers-reduced-motion:reduce){ .callout.pop .callout-main{animation:none} .needle,.vm-label{transition:none} .gun-call{animation:none} }
+/* blurring the moving picture behind every panel costs a phone several milliseconds a frame */
+@media (pointer:coarse){ .board,.gun,.pad .shot button,.overlay{backdrop-filter:none;-webkit-backdrop-filter:none} .board,.gun{background:rgba(6,18,24,.93)} }
 </style>
 
 <div id="stage"></div>
@@ -664,39 +666,66 @@ const post = (() => {
 function drawFrame() { if (post.on) post.render(performance.now() / 1000); else renderer.render(scene, camera); }
 
 /* ---- graphics: High has floodlight shadows, bloom, 3D spectators and full resolution; Fast drops those and draws fewer pixels.
-   Auto starts on High. If play runs slowly on this device it first turns off bloom, the 3D spectators and the second set of shadows, then steps down to Fast, for good. ---- */
-const gfx = { choice: 'auto', autoFast: false, lite: false, level: '', samples: [], skip: 30, checked: false };
-try { gfx.choice = localStorage.getItem('ac-gfx') || 'auto'; gfx.autoFast = localStorage.getItem('ac-gfx-auto') === 'fast'; gfx.lite = localStorage.getItem('ac-gfx-auto') === 'lite'; } catch (_) {}
+   Auto works down a ladder until play is smooth. It measures while the menu is up, where a pause can't be felt; during an
+   innings it only ever changes between balls. Phones start one rung down. ---- */
+const GFX_STEPS = [
+  { level: 'high', full: true, px: 2, crowd: 1 },
+  { level: 'high', full: true, px: 1.5, crowd: 0.5 },         // looks nearly the same: fewer pixels, half as many 3D spectators
+  { level: 'high', full: false, px: 1.5, crowd: 0 },          // no bloom, 3D spectators or second shadow map
+  { level: 'fast', full: false, px: 1.25, crowd: 0 },
+  { level: 'fast', full: false, px: 1, crowd: 0 },
+];
+const GFX_START = window.matchMedia && window.matchMedia('(pointer: coarse)').matches ? 1 : 0;
+const gfx = { choice: 'auto', step: GFX_START, now: -1, level: '', full: null, crowd: 1, samples: [], skip: 20, checked: false, due: false, cap: -1 };
+try { gfx.choice = localStorage.getItem('ac-gfx') || 'auto'; gfx.step = clamp(parseInt(localStorage.getItem('ac-gfx-step') || GFX_START, 10) || 0, GFX_START, GFX_STEPS.length - 1); } catch (_) {}
 const reliefs = [];       // the fielders' cloth relief maps: too far off to be worth drawing on Fast
 function applyGfx() {
-  const lvl = gfx.choice === 'auto' ? (gfx.autoFast ? 'fast' : 'high') : gfx.choice;
-  const lab = document.getElementById('gfx-auto-label'); if (lab) lab.textContent = gfx.choice === 'auto' ? `Auto · ${lvl === 'high' ? 'High' : 'Fast'}` : 'Auto';
-  const full = lvl === 'high' && !(gfx.choice === 'auto' && gfx.lite);
-  if (lvl === gfx.level && full === gfx.full) return;
-  gfx.level = lvl; gfx.full = full;
-  const high = lvl === 'high', dpr = window.devicePixelRatio || 1;
-  renderer.setPixelRatio(high ? Math.min(2, dpr) : Math.min(1.25, dpr));
-  renderer.shadowMap.enabled = high;
-  key.castShadow = high; key2.castShadow = full;
-  post.on = full && post.able; if (!post.on) post.free();
-  fullOnly.forEach(o => { o.visible = full; });
-  groundMat.defines = Object.assign({ STANDARD: '' }, full ? { RICH_TURF: '' } : {}); groundMat.needsUpdate = true;      // blade relief and dew
-  lampGlow.forEach(([m, k]) => { m.opacity = k * (post.on ? 0.5 : 1); });       // the bloom does most of this job itself
-  reliefs.forEach(r => { r.m.normalMap = high ? r.map : null; });
-  scene.traverse(o => { if (o.material) (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => { m.needsUpdate = true; }); });
+  const step = gfx.choice === 'high' ? 0 : gfx.choice === 'fast' ? 3 : gfx.step, { level, full, px, crowd } = GFX_STEPS[step];
+  const high = level === 'high', lab = document.getElementById('gfx-auto-label'); if (lab) lab.textContent = gfx.choice === 'auto' ? `Auto · ${high ? 'High' : 'Fast'}` : 'Auto';
+  gfx.due = false;
+  if (step === gfx.now) return;
+  const rebuild = level !== gfx.level || full !== gfx.full;    // only these need new shaders; the rest is instant
+  Object.assign(gfx, { now: step, level, full, crowd, samples: [], skip: 20 });
+  renderer.setPixelRatio(Math.min(px, window.devicePixelRatio || 1));
+  fullOnly.forEach(o => { o.visible = crowd > 0; o.count = crowd < 1 ? o.userData.front : o.userData.all; });
+  if (rebuild) {
+    renderer.shadowMap.enabled = high;
+    key.castShadow = high; key2.castShadow = full;
+    post.on = full && post.able; if (!post.on) post.free();
+    groundMat.defines = Object.assign({ STANDARD: '' }, full ? { RICH_TURF: '' } : {});      // blade relief and dew
+    lampGlow.forEach(([m, k]) => { m.opacity = k * (post.on ? 0.5 : 1); });       // the bloom does most of this job itself
+    reliefs.forEach(r => { r.m.normalMap = high ? r.map : null; });
+    scene.traverse(o => { if (o.material) (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => { m.needsUpdate = true; }); });
+  }
   resize();
+  if (rebuild && actorsReady) warmUp();
 }
-// called every frame of play while Auto is still on High
+// called every frame while Auto is on: is one frame in four late? Then the next rung down is due
 function sampleGfx(rawDt) {
-  if (gfx.checked || gfx.choice !== 'auto' || gfx.level !== 'high' || document.hidden) return;
-  if (gfx.skip > 0) { gfx.skip--; return; }                   // shaders compiling, models settling
+  if (gfx.checked || gfx.due || gfx.choice !== 'auto' || gfx.now >= GFX_STEPS.length - 1 || document.hidden || rawDt > 0.4) return;
+  if (gfx.skip > 0) { gfx.skip--; return; }
   gfx.samples.push(rawDt);
-  if (gfx.samples.length < 180) return;
-  const med = gfx.samples.slice().sort((a, b) => a - b)[gfx.samples.length >> 1];
-  if (med <= 1 / 40) { gfx.checked = true; return; }
-  if (!gfx.lite) { gfx.lite = true; gfx.samples = []; gfx.skip = 30; } else { gfx.autoFast = true; gfx.checked = true; }
-  try { localStorage.setItem('ac-gfx-auto', gfx.autoFast ? 'fast' : 'lite'); } catch (_) {}
-  applyGfx();
+  if (gfx.samples.length < (phase === 'menu' ? 40 : 120)) return;
+  const t = gfx.samples.sort((a, b) => a - b), at = k => t[Math.floor(t.length * k)], steady30 = at(0.1) > 0.03 && at(0.75) < 0.036; gfx.samples = [];
+  if (at(0.75) <= 1 / 45) return;
+  if (steady30 && gfx.cap < 0) gfx.cap = gfx.now;
+  if (steady30 && gfx.level === 'fast' && gfx.cap < 3) { gfx.step = gfx.cap; gfx.checked = true; }      // held at 30 by a battery saver, not by the graphics: keep the good looks
+  else gfx.step = gfx.now + 1;
+  try { localStorage.setItem('ac-gfx-step', gfx.step); } catch (_) {}
+  gfx.due = true;
+  if (phase === 'menu') applyGfx();                             // otherwise nextBall() does it
+}
+// draw one frame with everything in it, seen or not, so that no shader, texture or model is first prepared in the middle of a ball
+function warmUp() {
+  const back = [];
+  scene.traverse(o => { if ((o.isMesh || o.isPoints || o.isSprite) && o.frustumCulled) { back.push(o); o.frustumCulled = false; } });
+  nearStumps.leds.forEach(l => { l.visible = true; });
+  const own = particles.count === 0; if (own) { particles.burst({ at: { x: 0, y: -5, z: -10 }, n: 4, spread: 0, colors: [_white], alpha: 0.01, size: 0.01, life: 9, floor: -9 }); particles.update(0); }
+  drawFrame();
+  const gl = renderer.getContext(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));       // wait until it has really been drawn
+  if (own) { particles.clear(); particles.update(0); }
+  nearStumps.leds.forEach(l => { l.visible = false; });
+  back.forEach(o => { o.frustumCulled = true; });
 }
 
 /* ---- floodlights: four towers on the diagonals. The one behind the striker's right shoulder casts
@@ -716,7 +745,7 @@ FILL.forEach(([k, s]) => {
 const SHADOW2 = { r: 17, at: keyAim.clone(), dir: TOWERS[2].clone().sub(keyAim).normalize() };
 {
   const s = key2.shadow, R = SHADOW2.r;
-  s.mapSize.set(2048, 2048); s.bias = -0.0005; s.normalBias = 0.03; s.radius = 3;
+  s.mapSize.set(1024, 1024); s.bias = -0.0005; s.normalBias = 0.04; s.radius = 2;
   Object.assign(s.camera, { left: -R, right: R, bottom: -R, top: R, near: 50, far: 130 }); s.camera.updateProjectionMatrix();
   scene.add(key2.target);
 }
@@ -1316,10 +1345,10 @@ const bigScreen = (() => {
   const text = (s, x, ty, px, col, align) => { g.font = `900 ${px}px ${FONT}`; g.fillStyle = col; g.textAlign = align || 'left'; g.textBaseline = 'middle'; g.fillText(s, x, ty); };
   function paint() {
     if (card) {
-      const [s, bg, fg] = CARDS[card], k = Math.min(1, t * 4), on = Math.floor(t * 5) % 2;
+      const [s, bg, fg] = CARDS[card];
       g.fillStyle = bg; g.fillRect(0, 0, W, H);
-      g.fillStyle = 'rgba(255,255,255,.16)'; for (let i = -2; i < 9; i++) { const x = i * 80 + (t * 120) % 80; g.beginPath(); g.moveTo(x, H); g.lineTo(x + 36, H); g.lineTo(x + 116, 0); g.lineTo(x + 80, 0); g.fill(); }
-      text(s, W / 2, H / 2 + 8, 90 + 90 * k, on ? fg : '#ffffff', 'center');
+      g.fillStyle = 'rgba(255,255,255,.16)'; for (let i = -2; i < 9; i++) { const x = i * 80 + 40; g.beginPath(); g.moveTo(x, H); g.lineTo(x + 36, H); g.lineTo(x + 116, 0); g.lineTo(x + 80, 0); g.fill(); }
+      text(s, W / 2, H / 2 + 8, 180, fg, 'center');
     } else {
       const need = match.target != null ? Math.max(0, match.target - state.runs) : null;
       g.fillStyle = '#07141c'; g.fillRect(0, 0, W, H); g.fillStyle = '#16244d'; g.fillRect(0, 0, W, 46); g.fillStyle = '#f0a431'; g.fillRect(0, 46, W, 4);
@@ -1330,9 +1359,9 @@ const bigScreen = (() => {
     tex.needsUpdate = true;
   }
   return {
-    show(kind) { card = CARDS[kind] ? kind : null; t = 0; },
+    show(kind) { card = CARDS[kind] ? kind : null; t = 0; last = ''; if (card) paint(); },
     update(dt) {
-      if (card) { const f = Math.floor(t * 12); t += dt; if (t > 3) { card = null; last = ''; } else if (Math.floor(t * 12) !== f) paint(); return; }
+      if (card) { t += dt; mat.color.setScalar(t < 1.6 && !reducedMotion && Math.floor(t * 5) % 2 ? 0.75 : 1.12); if (t > 3) { card = null; mat.color.setScalar(1.12); } return; }       // painted once: redrawing it every frame made phones stutter
       const now = [state.runs, state.wkts, state.balls, match.label, match.target].join();
       if (now !== last) { last = now; paint(); }
     },
@@ -1469,13 +1498,14 @@ const jets = [];
     fragmentShader: `varying vec3 vC; varying float vL; void main(){ vec3 c = vC * vL * 1.35 + vec3(0.0022, 0.0032, 0.0038); gl_FragColor = vec4(pow(c, vec3(1.0 / 2.2)), 1.0); }`,
   });
   const shirts = [0xf0a431, 0xf0a431, 0xf4b84a, 0x3462d6, 0x3462d6, 0x2c55c0, 0xf2f2ee, 0xe9e6dc, 0xc8453c, 0x2e8b57, 0x6b4fa0, 0x2a3036, 0xd86aa0, 0x3aa6c8].map(lin);
-  const SECTORS = 16, ROWS = 8, r = rng(404), lists = Array.from({ length: SECTORS }, () => []);
+  const front = new Array(16).fill(0), SECTORS = 16, ROWS = 8, r = rng(404), lists = Array.from({ length: SECTORS }, () => []);
   for (let row = 0; row < ROWS; row++) {
     const v = (row + 1.02) / CROWD.rows, rad = STAND.r(v) - 0.5, y = STAND.y(v) - 0.3, n = Math.floor(2 * Math.PI * rad / 0.62);
     for (let i = 0; i < n; i++) {
       const u = i / n, th = u * Math.PI * 2;
       if (Math.floor(u * CROWD.reps * CROWD.cols) % CROWD.block < 2 || r() < 0.12 || inWater(th, y)) continue;                         // stairs and empty seats
       if (Math.abs(Math.sin(th)) < Math.sin(SCREEN.span / 2 + 0.02) && row < 7) continue;                                      // hidden behind the sightscreens
+      if (row < 4) front[Math.floor(u * SECTORS)]++;
       lists[Math.floor(u * SECTORS)].push([th, rad, y, r(), r(), r(), shirts[(r() * shirts.length) | 0], 0.92 + r() * 0.16]);
     }
   }
@@ -1488,6 +1518,7 @@ const jets = [];
     _o3.scale.set(1, 1, 1);
     g.setAttribute('who', new THREE.InstancedBufferAttribute(who, 4)); g.setAttribute('shirt', new THREE.InstancedBufferAttribute(sh, 3));
     const th = (k + 0.5) / SECTORS * Math.PI * 2; g.boundingSphere = new THREE.Sphere(new THREE.Vector3(85 * Math.sin(th), 5, PITCH_C + 85 * Math.cos(th)), 20);
+    mesh.userData.all = list.length; mesh.userData.front = front[k];
     scene.add(mesh); fullOnly.push(mesh);
   });
 }
@@ -2899,9 +2930,16 @@ const sound = (() => {
     for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
     return b;
   }
-  function murmurBuffer(sec) {
-    const sr = ctx.sampleRate, n = Math.floor(sec * sr), out = new Float32Array(n);
-    for (let v = 0; v < 14; v++) {
+  // the crowd's murmur and applause are worked out a little at a time while the menu is up, so pressing Start doesn't stall
+  const CROWD_SR = 24000, toBuffer = d => { const b = ctx.createBuffer(1, d.length, CROWD_SR); b.getChannelData(0).set(d); return b; };
+  const crowdSound = new Promise(done => {
+    const jobs = [], mur = murmurData(4, jobs), res = {};
+    jobs.push(() => { res.clap = clapData(3.2); }, () => { res.murmur = mur(); done(res); });
+    (function next() { const j = jobs.shift(); if (j) { j(); setTimeout(next, 12); } })();
+  });
+  function murmurData(sec, jobs) {
+    const sr = CROWD_SR, n = Math.floor(sec * sr), out = new Float32Array(n);
+    for (let v = 0; v < 14; v++) jobs.push(() => {
       const f = rnd(280, 1700), bw = rnd(160, 420), r = Math.exp(-Math.PI * bw / sr), c = 2 * r * Math.cos(2 * Math.PI * f / sr), r2 = r * r;
       const k = Math.max(1, Math.round(rnd(2.2, 5.5) * sec)) / sec, ph = rnd(0, 6.28), amp = rnd(0.4, 1);
       let y1 = 0, y2 = 0;
@@ -2909,14 +2947,16 @@ const sound = (() => {
         const y = (Math.random() * 2 - 1) * (1 - r) + c * y1 - r2 * y2; y2 = y1; y1 = y;
         const e = Math.max(0, Math.sin(2 * Math.PI * k * i / sr + ph)); out[i] += y * (0.25 + e * e) * amp;
       }
-    }
+    });
+    return () => {
     let m = 0; for (let i = 0; i < n; i++) m = Math.max(m, Math.abs(out[i]));
     const fade = Math.floor(sr * 0.04);
     for (let i = 0; i < n; i++) out[i] = out[i] / m * Math.min(1, i / fade, (n - 1 - i) / fade);
-    const b = ctx.createBuffer(1, n, sr); b.getChannelData(0).set(out); return b;
+    return out;
+    };
   }
-  function clapBuffer(sec) {                     // applause: hundreds of tiny hand-claps, thinning out
-    const sr = ctx.sampleRate, n = Math.floor(sec * sr), out = new Float32Array(n);
+  function clapData(sec) {                       // applause: hundreds of tiny hand-claps, thinning out
+    const sr = CROWD_SR, n = Math.floor(sec * sr), out = new Float32Array(n);
     let t = 0;
     while (t < sec) {
       const dens = 90 * Math.exp(-t / (sec * 0.45)) + 6;
@@ -2927,7 +2967,7 @@ const sound = (() => {
     }
     let m = 0; for (let i = 0; i < n; i++) m = Math.max(m, Math.abs(out[i]));
     for (let i = 0; i < n; i++) out[i] /= m;
-    const b = ctx.createBuffer(1, n, sr); b.getChannelData(0).set(out); return b;
+    return out;
   }
 
   function unlock() {
@@ -2945,17 +2985,16 @@ const sound = (() => {
       voiceBus = ctx.createGain(); voiceBus.gain.value = enabled ? 1 : 0; voiceBus.connect(limit);   // commentary skips the crowd compressor
       sfx = ctx.createGain(); sfx.gain.value = 1; sfx.connect(master);
       crowdBus = ctx.createGain(); crowdBus.gain.value = 0.5; crowdBus.connect(master);
-      // build the crowd a moment later so the first tap stays snappy
-      setTimeout(() => {
+      crowdSound.then(d => {
         try {
-          murmur = murmurBuffer(4); clapBuf = clapBuffer(3.2);
+          murmur = toBuffer(d.murmur); clapBuf = toBuffer(d.clap);
           const src = ctx.createBufferSource(); src.buffer = murmur; src.loop = true;
           const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 2400;
           bedGain = ctx.createGain(); bedGain.gain.value = 0.0001;
           src.connect(lp); lp.connect(bedGain); bedGain.connect(crowdBus); src.start();
           bedGain.gain.setTargetAtTime(bedBase, T(), 1.5);
         } catch (_) {}
-      }, 30);
+      });
     } catch (_) { ctx = null; }
   }
   function setEnabled(on) {
@@ -3597,6 +3636,7 @@ function startInnings(m) {
   if (res) showEnd(res); else nextBall();
 }
 function nextBall() {
+  if (gfx.due) applyGfx();
   const overIdx = Math.floor(state.balls / 6);
   let newOver = false;
   if (overIdx !== state.over) {
@@ -4122,7 +4162,7 @@ function tick(ms) {
   const wall = ms / 1000;
   const rawDt = wall - (lastWall || wall), wallDt = Math.min(0.05, rawDt); lastWall = wall;
   if (pause.on) { if (!pause.drawn) { drawFrame(); pause.drawn = true; } requestAnimationFrame(tick); return; }
-  if (phase === 'runup' || phase === 'delivery' || phase === 'hit') sampleGfx(rawDt);
+  if (phase === 'runup' || phase === 'delivery' || phase === 'hit' || (phase === 'menu' && actorsReady)) sampleGfx(rawDt);
   fx.scale = timeScaleAt(wall);
   const dt = wallDt * fx.scale;
   gClock += dt;
@@ -4361,7 +4401,9 @@ layoutMeter(LEVELS.club.W);
 updateHUD(); updateChips(); syncCamSettings(); syncModeInfo();
 { const r = document.getElementById('gfx-' + gfx.choice); if (r) r.checked = true; }
 document.querySelectorAll('input[name="gfx"]').forEach(r => r.addEventListener('change', () => {
-  gfx.choice = r.value; try { localStorage.setItem('ac-gfx', r.value); } catch (_) {}
+  gfx.choice = r.value;
+  if (r.value === 'auto') { Object.assign(gfx, { step: GFX_START, checked: false, cap: -1 }); try { localStorage.removeItem('ac-gfx-step'); } catch (_) {} }      // measure afresh
+  try { localStorage.setItem('ac-gfx', r.value); } catch (_) {}
   applyGfx();
 }));
 applyGfx();
@@ -4374,7 +4416,7 @@ resize();
 requestAnimationFrame(tick);
 $('btn-start').disabled = true; $('btn-start').textContent = 'Loading players…';
 loadModels().then(() => {
-  initActors();
+  initActors(); warmUp();
   $('btn-start').disabled = false; syncCamSettings();
   setTimeout(() => $('btn-start').focus(), 60);
 }).catch(err => {
